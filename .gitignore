@@ -1,2 +1,3 @@
 *.pyc
 screenshot_resized.png
+/secrets.h

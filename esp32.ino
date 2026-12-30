@@ -6,14 +6,13 @@
 TFT_eSPI tft = TFT_eSPI();
 
 // --- Учетные данные Wi-Fi ---
-// !!! ЗАМЕНИТЕ НА ВАШИ ДАННЫЕ !!!
-const char* ssid = "****";
-const char* password = "****";
+// ssid и password задаются в secrets.h (образец: secrets.h.example)
+#include "secrets.h"
 // ----------------------------
 
 // --- Адрес и порт Python сервера ---
 // !!! ЗАМЕНИТЕ НА IP АДРЕС ПК С PYTHON СКРИПТОМ !!!
-const char* server_ip = "192.168.0.158";
+const char* server_ip = "192.168.5.162";
 const uint16_t server_port = 8888;
 // ---------------------------------
 
@@ -33,11 +32,11 @@ int connection_failure_count = 0;
 const int MAX_CONNECTION_FAILURES = 10; // Порог для перерисовки
 // ------------------------------------
 
-// --- Определим цвета для удобства (учитывая инверсию) ---
-#define BIOS_BACKGROUND TFT_BLUE        // Станет ~желтым/светлым
-#define BIOS_TEXT_NORMAL TFT_LIGHTGREY // Станет темным серо-синим
-#define BIOS_TEXT_VALUE TFT_WHITE     // Станет черным
-#define BIOS_HIGHLIGHT TFT_WHITE      // Выделение в меню (станет черным текстом на фоне)
+// --- Определим цвета для удобства ---
+#define BIOS_BACKGROUND TFT_BLUE
+#define BIOS_TEXT_NORMAL TFT_LIGHTGREY
+#define BIOS_TEXT_VALUE TFT_WHITE
+#define BIOS_HIGHLIGHT TFT_WHITE // Выделение в меню
 #define BIOS_HEADER_BG BIOS_BACKGROUND // Фон хедера
 #define BIOS_FOOTER_BG BIOS_BACKGROUND // Фон футера
 
@@ -66,11 +65,11 @@ void setup() {
     tft.init();
     Serial.println(" Done.");
     tft.setRotation(3); // Ландшафтная ориентация
-    Serial.print("Inverting display colors...");
-    tft.invertDisplay(true); // Включаем инверсию, на этом конкретном дисплее нормальные цвета только в режиме инверсии
-    Serial.println(" Done.");
+    // Панель с контроллером ST7789 (настройки в tft_setup.h), инверсия не нужна.
+    // С драйвером ILI9341 она тоже работает, но с чужой гаммой: грубые тени и искажённые цвета.
+    tft.invertDisplay(false);
 
-    // Включение подсветки (если пин определен в User_Setup.h)
+    // Включение подсветки (если пин определен в tft_setup.h)
 #ifdef TFT_BL
     pinMode(TFT_BL, OUTPUT);
     digitalWrite(TFT_BL, TFT_BACKLIGHT_ON);
@@ -80,6 +79,10 @@ void setup() {
     // --- Подключение к Wi-Fi ---
     Serial.printf("Connecting to WiFi SSID: %s ", ssid);
     WiFi.begin(ssid, password);
+    // Броски тока радиомодуля просаживают питание, и дисплей мерцает:
+    // убираем рывки режима сна и снижаем пиковую мощность передатчика
+    WiFi.setSleep(false);
+    WiFi.setTxPower(WIFI_POWER_8_5dBm);
     int attempts = 0;
     while (WiFi.status() != WL_CONNECTED && attempts < 20) { // Ожидаем подключения (макс. ~10 сек)
         delay(500);
@@ -91,6 +94,7 @@ void setup() {
         Serial.println("\nWiFi connected!");
         Serial.print("IP address: ");
         Serial.println(WiFi.localIP());
+        Serial.printf("RSSI: %d dBm\n", WiFi.RSSI());
     } else {
         Serial.println("\nFailed to connect to WiFi. Cannot proceed.");
         // Отобразить ошибку на экране

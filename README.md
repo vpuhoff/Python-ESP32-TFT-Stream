@@ -58,7 +58,7 @@ This project demonstrates streaming visual data in real-time from a PC to an ESP
 * **Arduino IDE** (version 1.8.19 or 2.x) OR **PlatformIO IDE** (within VS Code).
 * **ESP32 Arduino Core:** Board support package for ESP32. Install via the Boards Manager in Arduino IDE or PlatformIO's interface.
 * **TFT_eSPI Library:** Install via the Arduino Library Manager or manually from [Bodmer's GitHub](https://github.com/Bodmer/TFT_eSPI).
-    * **Crucially, you MUST configure TFT_eSPI for your specific ESP32 board and TFT display.** This involves editing the library's `User_Setup.h` file (or selecting the correct setup in `User_Setup_Select.h`) to define the correct pins (MOSI, SCLK, CS, DC, RST, BL - if used) and the display driver chip (e.g., `ILI9341_DRIVER`, `ST7789_DRIVER`).
+    * **Crucially, you MUST configure TFT_eSPI for your specific ESP32 board and TFT display.** This is done in `tft_setup.h` next to the sketch, which defines the correct pins (MOSI, SCLK, CS, DC, RST, BL - if used) and the display driver chip (e.g., `ILI9341_DRIVER`, `ST7789_DRIVER`).
 
 ## Setup & Installation
 
@@ -69,14 +69,16 @@ This project demonstrates streaming visual data in real-time from a PC to an ESP
     ```
 
 2.  **Configure TFT_eSPI:**
-    * Locate the installed TFT_eSPI library folder (usually in your Arduino `libraries` folder).
-    * Edit `User_Setup.h` (or `User_Setup_Select.h`) according to your ESP32-C3 board's SPI pins and your specific TFT display model/driver. **This step is essential for the display to work correctly.**
+    * Edit `tft_setup.h` in this repository: display driver, pins, colour order and SPI frequency. **This step is essential for the display to work correctly.** The defaults are for an ESP32-C3 with an ST7789 panel.
+    * Keep `tft_setup.h` in the same folder as `esp32.ino`. TFT_eSPI picks it up instead of its own `User_Setup.h`, so the library stays unmodified and updating it does not reset the settings.
+    * `tft_setup.h` also works around the `tft.init()` crash of TFT_eSPI 2.5.43 on ESP32-C3 with ESP32 core 3.3.11.
+    * For a panel that needs inversion, change `tft.invertDisplay(false)` in `setup()`.
+    * If the display flickers while Wi-Fi is active, add a 220-470 uF capacitor and a 0.1 uF ceramic one between VCC and GND next to the display.
 
 3.  **Configure ESP32 Client (`esp32.ino.txt` or your `.ino` file):**
     * Open the `.ino` file in your Arduino IDE or PlatformIO.
+    * Copy `secrets.h.example` to `secrets.h` (ignored by git) and set `ssid` and `password` of a 2.4 GHz network.
     * Modify the following variables at the top of the file:
-        * `ssid`: Your Wi-Fi network name.
-        * `password`: Your Wi-Fi password.
         * `server_ip`: The **static IP address** of the PC running the Python server.
         * `server_port`: The port the server will listen on (must match Python script). Default: `8888`.
         * `PIXEL_BUFFER_SIZE`: Ensure this is large enough to hold the biggest data chunk sent by Python (must be >= `MAX_CHUNK_DATA_SIZE` in Python). Default: `10 * 1024` (10KB).
@@ -156,7 +158,7 @@ This project demonstrates streaming visual data in real-time from a PC to an ESP
 * **ESP32 Reboots / Crashes:** Check for Out of Memory (try reducing `PIXEL_BUFFER_SIZE` on ESP32), verify TFT_eSPI pin configuration and driver.
 * **ESP32 "Exceeds buffer size" error:** Ensure `MAX_CHUNK_DATA_SIZE` (Python) <= `PIXEL_BUFFER_SIZE` (ESP32).
 * **Display Blank / Garbage / Wrong Colors:**
-    * **Crucial: Double-check TFT_eSPI configuration (`User_Setup.h`) for pins and driver.**
+    * **Crucial: Double-check TFT_eSPI configuration (`tft_setup.h`) for pins and driver.**
     * Verify wiring.
     * Adjust `tft.invertDisplay(true/false)` in ESP32 `setup()`.
     * Fine-tune `GAMMA` and `WB_SCALE` in `server.py`.
@@ -181,7 +183,6 @@ This project demonstrates streaming visual data in real-time from a PC to an ESP
 * Add options for different pixel formats (e.g., grayscale).
 * Explore simple lossless compression (e.g., Run-Length Encoding) if beneficial.
 * Make server settings configurable via command-line arguments or a configuration file.
-* Implement dithering during RGB565 conversion for smoother gradients.
 * More sophisticated error handling and reporting.
 * Allow dynamic selection of `IMAGE_SOURCE_MODE` without restarting the server.
 * Refine the adaptive threshold algorithm for smoother transitions and better target FPS adherence.

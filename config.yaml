@@ -11,11 +11,12 @@ default_pipeline_settings:
   socket_timeout: 2.0                # Таймаут для операций с клиентским сокетом (send/recv)
 
   # Настройки качества изображения и производительности
-  gamma: 2.2
+  gamma: 1.0                         # 1.0 = без изменений; больше - темнее, меньше - светлее
   wb_scale: [1.0, 1.0, 1.0]          # R, G, B мультипликаторы баланса белого
   target_fps: 15.0                   # Целевой FPS для адаптивного порога
   min_dirty_rect_threshold: 10       # Минимальный порог для dirty_rect
-  max_dirty_rect_threshold: 200      # Максимальный порог
+  max_dirty_rect_threshold: 30       # Максимальный порог (сумма отличий по R+G+B); больше - выше FPS, но грубее цвет
+  exact_refresh_interval_sec: 2.0    # Как часто досылать отличия, не превысившие порог
   threshold_adjustment_step_up: 8    # Шаг увеличения порога (если FPS ниже цели)
   threshold_adjustment_step_down: 4  # Шаг уменьшения порога (если FPS выше цели)
   fps_history_size: 10               # Количество последних времен обработки кадра для расчета FPS

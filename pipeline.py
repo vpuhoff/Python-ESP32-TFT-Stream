@@ -8,7 +8,6 @@ import struct
 import numpy as np
 from collections import deque
 import mss # Для SCREEN_CAPTURE
-from numba import jit, types
 
 
 # Импорт ваших генераторов
@@ -20,69 +19,21 @@ from window_capture import WindowScreenshotter
 
 # from graphics_engine import MonitorGraphicsEngine # Если используется напрямую
 
-# Вспомогательная функция для преобразования RGB в RGB565
-@jit(nopython=True)
-def rgb_to_rgb565(r, g, b):
-    """Преобразует значения R, G, B в 16-битный формат RGB565."""
-    return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
-
-# The decorator's return type signature is now corrected
-@jit(types.UniTuple(types.UniTuple(types.float32, 3), 2)(types.float32, types.float32, types.float32), nopython=True)
-def _quantize_and_get_error_numba(r, g, b):
-    # This part of the code remains the same as the logic is sound
-    
-    new_r = round(r / 8.0) * 8.0
-    if new_r < 0.0: new_r = 0.0
-    if new_r > 255.0: new_r = 255.0
-
-    new_g = round(g / 4.0) * 4.0
-    if new_g < 0.0: new_g = 0.0
-    if new_g > 255.0: new_g = 255.0
-    
-    new_b = round(b / 8.0) * 8.0
-    if new_b < 0.0: new_b = 0.0
-    if new_b > 255.0: new_b = 255.0
-    
-    error_r = r - new_r
-    error_g = g - new_g
-    error_b = b - new_b
-    
-    # The return statement's structure remains correct
-    return (new_r, new_g, new_b), (error_r, error_g, error_b)
-
-# This function remains without changes
-@jit(nopython=True)
-def _apply_dithering_numba(pixels, width, height):
-    for y in range(height):
-        for x in range(width):
-            old_r, old_g, old_b = pixels[y, x]
-            
-            (new_r, new_g, new_b), (error_r, error_g, error_b) = _quantize_and_get_error_numba(old_r, old_g, old_b)
-            
-            pixels[y, x] = (new_r, new_g, new_b)
-            
-            if x < width - 1:
-                pixels[y, x + 1, 0] += error_r * 7 / 16.0
-                pixels[y, x + 1, 1] += error_g * 7 / 16.0
-                pixels[y, x + 1, 2] += error_b * 7 / 16.0
-            
-            if y < height - 1:
-                if x > 0:
-                    pixels[y + 1, x - 1, 0] += error_r * 3 / 16.0
-                    pixels[y + 1, x - 1, 1] += error_g * 3 / 16.0
-                    pixels[y + 1, x - 1, 2] += error_b * 3 / 16.0
-                
-                pixels[y + 1, x, 0] += error_r * 5 / 16.0
-                pixels[y + 1, x, 1] += error_g * 5 / 16.0
-                pixels[y + 1, x, 2] += error_b * 5 / 16.0
-                
-                if x < width - 1:
-                    pixels[y + 1, x + 1, 0] += error_r * 1 / 16.0
-                    pixels[y + 1, x + 1, 1] += error_g * 1 / 16.0
-                    pixels[y + 1, x + 1, 2] += error_b * 1 / 16.0
+def _build_bayer_matrix(order):
+    """Возвращает матрицу Байера 2^order x 2^order со значениями от 0 до 4^order - 1."""
+    matrix = np.zeros((1, 1), dtype=np.int32)
+    for _ in range(order):
+        matrix = np.block([[4 * matrix, 4 * matrix + 2],
+                           [4 * matrix + 3, 4 * matrix + 1]])
+    return matrix
 
 
-            
+# Пороги упорядоченного дизеринга 8x8, строго внутри (0, 1)
+_BAYER_8X8 = ((_build_bayer_matrix(3) + 0.5) / 64.0).astype(np.float32)
+# Максимальные уровни каналов R, G, B в RGB565
+_RGB565_MAX_LEVELS = np.array([31, 63, 31], dtype=np.float32)
+
+
 class StreamPipeline:
     """
     Управляет одним потоковым пайплайном: прослушивание порта, генерация кадров,
@@ -108,9 +59,11 @@ class StreamPipeline:
         self._sct_instance_local_to_generator_thread = None # Экземпляр mss.mss(), создаваемый в потоке генератора
 
         # Состояние для потребителя, сбрасывается для каждой новой сессии клиента
-        self._prev_processed_image = None
+        self._last_sent_image = None # То, что сейчас реально показано на экране клиента
         self._current_dynamic_threshold = self.config.get('min_dirty_rect_threshold', 10)
         self._frame_processing_times_history = deque(maxlen=self.config.get('fps_history_size', 10))
+
+        self._color_lut = self._build_color_lut()
 
         self._log(f"Экземпляр Pipeline создан для порта {self.port}.")
 
@@ -177,99 +130,42 @@ class StreamPipeline:
             traceback.print_exc()
             return False
 
-    def _apply_gamma_and_white_balance(self, img: Image.Image) -> Image.Image:
-        """Применяет гамма-коррекцию и баланс белого к изображению."""
-        if img.mode != 'RGB': img = img.convert('RGB')
-        img_array = np.array(img, dtype=np.float32) / 255.0
-        
+    def _build_color_lut(self) -> np.ndarray:
+        """
+        Строит таблицу 256x3: значение канала -> дробный уровень RGB565 после гаммы и баланса белого.
+        Дробная часть сохраняется, чтобы дизеринг мог передать промежуточные оттенки.
+        """
         gamma = self.config.get('gamma', 1.0)
-        img_corrected = np.power(img_array, gamma)
-        
-        wb_scale_config = self.config.get('wb_scale', (1.0, 1.0, 1.0))
-        if not (isinstance(wb_scale_config, (list, tuple)) and len(wb_scale_config) == 3):
-            self._log(f"Некорректный формат wb_scale: {wb_scale_config}. Используется (1.0, 1.0, 1.0).", "WARN")
-            wb_scale_config = (1.0, 1.0, 1.0)
-            
-        scale_np = np.array(wb_scale_config).reshape(1, 1, 3)
-        img_balanced = img_corrected * scale_np
-        
-        img_final_np = np.clip(img_balanced * 255.0, 0, 255).astype(np.uint8)
+        wb_scale = self.config.get('wb_scale', (1.0, 1.0, 1.0))
+        if not (isinstance(wb_scale, (list, tuple)) and len(wb_scale) == 3):
+            self._log(f"Некорректный формат wb_scale: {wb_scale}. Используется (1.0, 1.0, 1.0).", "WARN")
+            wb_scale = (1.0, 1.0, 1.0)
 
-        # Меняем местами 0-й (R) и 2-й (B) каналы
-        # Способ 1: Явное присваивание (возможно, безопаснее)
+        values = np.power(np.arange(256) / 255.0, gamma)[:, None] * np.array(wb_scale, dtype=np.float64)
+        return (np.clip(values, 0.0, 1.0) * _RGB565_MAX_LEVELS).astype(np.float32)
 
-        return Image.fromarray(img_final_np, 'RGB')
+    def _image_to_rgb565(self, img: Image.Image) -> np.ndarray:
+        """
+        Преобразует кадр целиком в массив RGB565 (big-endian) с упорядоченным дизерингом.
+        Узор привязан к координатам экрана, поэтому неподвижные пиксели не мерцают,
+        а на границах чанков нет швов.
+        """
+        stage_start_time = time.monotonic()
+        pixels = np.asarray(img if img.mode == 'RGB' else img.convert('RGB'))
+        height, width = pixels.shape[:2]
+        levels = np.empty(pixels.shape, dtype=np.float32)
+        for channel in range(3):
+            levels[:, :, channel] = self._color_lut[:, channel][pixels[:, :, channel]]
+        self.metrics['frame_processing_time'].labels(stage='color_correction', pipeline_name=self.name).observe(time.monotonic() - stage_start_time)
 
-    def _apply_dithering_to_rgb565_bytes(self, img: Image.Image) -> bytes:
-        processing_start_time = time.monotonic()
-        try:
-            processed_img = self._apply_gamma_and_white_balance(img)
-        except Exception as e:
-            self._log(f"Ошибка при применении гаммы/ББ: {e}. Используется исходное изображение.", "WARN")
-            processed_img = img.convert('RGB') if img.mode != 'RGB' else img
-        self.metrics['frame_processing_time'].labels(stage='color_correction', pipeline_name=self.name).observe(time.monotonic() - processing_start_time)
+        stage_start_time = time.monotonic()
+        thresholds = np.tile(_BAYER_8X8, (height // 8 + 1, width // 8 + 1))[:height, :width]
+        quantized = (levels + thresholds[:, :, None]).astype(np.uint16)
+        rgb565 = (quantized[:, :, 0] << 11) | (quantized[:, :, 1] << 5) | quantized[:, :, 2]
+        self.metrics['frame_processing_time'].labels(stage='rgb565_conversion', pipeline_name=self.name).observe(time.monotonic() - stage_start_time)
+        return rgb565.astype('>u2')
 
-        conversion_start_time = time.monotonic()
-
-        if processed_img.mode != 'RGB':
-            processed_img = processed_img.convert('RGB')
-        
-        pixels = np.array(processed_img, dtype=np.float32)
-        width, height = processed_img.size
-        
-        _apply_dithering_numba(pixels, width, height)
-        
-        pixels = np.clip(pixels, 0, 255).astype(np.uint8)
-        r, g, b = pixels[:, :, 0], pixels[:, :, 1], pixels[:, :, 2]
-        
-        rgb565_val = ((r >> 3).astype(np.uint16) << 11) | \
-                    ((g >> 2).astype(np.uint16) << 5)  | \
-                    (b >> 3).astype(np.uint16)
-
-        byte_data = rgb565_val.astype('>H').tobytes()
-        
-        self.metrics['frame_processing_time'].labels(stage='rgb565_conversion', pipeline_name=self.name).observe(time.monotonic() - conversion_start_time)
-
-        return byte_data
-
-
-    def _image_to_rgb565_bytes(self, img: Image.Image) -> bytes:
-        """Конвертирует PIL Image в байты RGB565 после применения коррекций."""
-        processing_start_time = time.monotonic()
-        try:
-            processed_img = self._apply_gamma_and_white_balance(img)
-        except Exception as e:
-            self._log(f"Ошибка при применении гаммы/ББ: {e}. Используется исходное изображение.", "WARN")
-            processed_img = img.convert('RGB') if img.mode != 'RGB' else img
-        self.metrics['frame_processing_time'].labels(stage='color_correction', pipeline_name=self.name).observe(time.monotonic() - processing_start_time)
-
-        conversion_start_time = time.monotonic()
-        # Убедимся, что processed_img это RGB перед загрузкой пикселей
-        if processed_img.mode != 'RGB':
-            processed_img = processed_img.convert('RGB')
-            
-        pixels = processed_img.load()
-        width, height = processed_img.size
-        byte_data = bytearray(width * height * 2)
-        idx = 0
-        for y_coord in range(height):
-            for x_coord in range(width):
-                try:
-                    pixel_val = pixels[x_coord, y_coord]
-                    if isinstance(pixel_val, int): # для 'L' или 'P' мода после неудачной конвертации
-                         r, g, b = pixel_val, pixel_val, pixel_val
-                    else:
-                         r, g, b = pixel_val[:3] # Берем первые 3 компоненты, если есть альфа
-                except (TypeError, IndexError) as e:
-                    self._log(f"Некорректный пиксель ({pixels[x_coord, y_coord]}, mode: {processed_img.mode}) при конвертации в RGB565: {e}. Пропуск кадра.", "ERROR")
-                    return b'' 
-                rgb565_val = rgb_to_rgb565(r, g, b)
-                struct.pack_into('!H', byte_data, idx, rgb565_val)
-                idx += 2
-        self.metrics['frame_processing_time'].labels(stage='rgb565_conversion', pipeline_name=self.name).observe(time.monotonic() - conversion_start_time)
-        return bytes(byte_data)
-
-    def _find_dirty_rects(self, img_prev: Image.Image | None, img_curr: Image.Image):
+    def _find_dirty_rects(self, img_prev: Image.Image | None, img_curr: Image.Image, threshold):
         """Находит измененные прямоугольники между двумя изображениями."""
         diff_start_time = time.monotonic()
         
@@ -292,7 +188,7 @@ class StreamPipeline:
             return
 
         abs_diff_arr = np.sum(np.abs(arr_curr - arr_prev), axis=2)
-        changed_pixels_mask = abs_diff_arr > self._current_dynamic_threshold
+        changed_pixels_mask = abs_diff_arr > threshold
         
         changed_y_coords, changed_x_coords = np.where(changed_pixels_mask)
 
@@ -436,7 +332,7 @@ class StreamPipeline:
     def _consumer_loop(self):
         """Цикл потока обработки и отправки кадров клиенту."""
         self._log("Поток потребителя запускается.")
-        self._prev_processed_image = None
+        self._last_sent_image = None
         self._current_dynamic_threshold = self.config.get('min_dirty_rect_threshold', 10)
         self._frame_processing_times_history.clear()
 
@@ -447,10 +343,13 @@ class StreamPipeline:
         history_size = self.config.get('fps_history_size', 10)
         hyst_factor = self.config.get('fps_hysteresis_factor', 0.1)
         min_thresh = self.config.get('min_dirty_rect_threshold', 5)
-        max_thresh = self.config.get('max_dirty_rect_threshold', 220)
+        max_thresh = self.config.get('max_dirty_rect_threshold', 30)
         step_up = self.config.get('threshold_adjustment_step_up', 10)
         step_down = self.config.get('threshold_adjustment_step_down', 5)
         max_chunk_data = self.config.get('max_chunk_data_size', 8192)
+        exact_refresh_interval = self.config.get('exact_refresh_interval_sec', 2.0)
+        # perf_counter: у time.monotonic() в Windows шаг ~16 мс, быстрые кадры давали бы 0 FPS
+        last_exact_refresh_time = time.perf_counter()
 
         while not self.pipeline_internal_stop_event.is_set() and not self.global_server_stop_event.is_set():
             try:
@@ -458,7 +357,7 @@ class StreamPipeline:
                 q_size = self.frames_queue.qsize()
                 self.metrics['frames_queue_size'].labels(pipeline_name=self.name).observe(q_size)
 
-                loop_processing_start_time = time.monotonic()
+                loop_processing_start_time = time.perf_counter()
 
                 if not isinstance(raw_frame, Image.Image):
                     self._log(f"Получен неверный тип кадра: {type(raw_frame)}. Пропуск.", "WARN")
@@ -471,13 +370,20 @@ class StreamPipeline:
                 )
                 self.metrics['frame_processing_time'].labels(stage='resize_thread', pipeline_name=self.name).observe(time.monotonic() - resize_start_time)
 
-                dirty_rects_list = list(self._find_dirty_rects(self._prev_processed_image, img_resized))
+                # Периодически досылаем и те отличия, которые меньше порога
+                diff_threshold = self._current_dynamic_threshold
+                if loop_processing_start_time - last_exact_refresh_time >= exact_refresh_interval:
+                    diff_threshold = 0
+                    last_exact_refresh_time = loop_processing_start_time
+
+                dirty_rects_list = list(self._find_dirty_rects(self._last_sent_image, img_resized, diff_threshold))
 
                 socket_error_this_frame = False
                 chunks_sent_this_frame = 0
                 send_duration_this_frame_start = 0
 
                 if dirty_rects_list:
+                    frame_rgb565 = self._image_to_rgb565(img_resized)
                     send_duration_this_frame_start = time.monotonic()
                     for x, y, w, h in dirty_rects_list:
                         full_rect_data_size = w * h * 2
@@ -490,11 +396,10 @@ class StreamPipeline:
                                 actual_chunk_h = min(chunk_h, h - current_y_offset)
                                 if actual_chunk_h <= 0: continue
 
-                                chunk_img_to_send = img_resized.crop((x, y + current_y_offset, x + w, y + current_y_offset + actual_chunk_h))
-                                chunk_data_bytes = self._apply_dithering_to_rgb565_bytes(chunk_img_to_send)
-                                if not chunk_data_bytes: continue
+                                chunk_y = y + current_y_offset
+                                chunk_data_bytes = frame_rgb565[chunk_y:chunk_y + actual_chunk_h, x:x + w].tobytes()
 
-                                packet_to_send = self._pack_update_packet(x, y + current_y_offset, w, actual_chunk_h, chunk_data_bytes)
+                                packet_to_send = self._pack_update_packet(x, chunk_y, w, actual_chunk_h, chunk_data_bytes)
                                 
                                 try:
                                     if not self.client_connection: raise socket.error("Client connection is None")
@@ -506,9 +411,7 @@ class StreamPipeline:
                                     socket_error_this_frame = True; break 
                             if socket_error_this_frame: break
                         else: 
-                            region_img_to_send = img_resized.crop((x,y, x+w, y+h))
-                            region_data_bytes = self._apply_dithering_to_rgb565_bytes(region_img_to_send)
-                            if not region_data_bytes: continue
+                            region_data_bytes = frame_rgb565[y:y + h, x:x + w].tobytes()
 
                             packet_to_send = self._pack_update_packet(x,y,w,h,region_data_bytes)
                             try:
@@ -527,10 +430,17 @@ class StreamPipeline:
                     if send_duration_this_frame_start > 0 :
                         self.metrics['dirty_rects_send_duration_seconds'].labels(pipeline_name=self.name).observe(time.monotonic() - send_duration_this_frame_start)
 
-                self._prev_processed_image = img_resized
+                    # Запоминаем только отправленные области: неотправленные отличия
+                    # должны накапливаться, пока не превысят порог
+                    if self._last_sent_image is None or self._last_sent_image.size != img_resized.size:
+                        self._last_sent_image = img_resized.copy()
+                    else:
+                        for x, y, w, h in dirty_rects_list:
+                            self._last_sent_image.paste(img_resized.crop((x, y, x + w, y + h)), (x, y))
+
                 self.metrics['frames_processed_total'].labels(pipeline_name=self.name).inc()
 
-                frame_total_processing_time = time.monotonic() - loop_processing_start_time
+                frame_total_processing_time = time.perf_counter() - loop_processing_start_time
                 self._frame_processing_times_history.append(frame_total_processing_time)
                 
                 if len(self._frame_processing_times_history) >= history_size and history_size > 0:
@@ -611,7 +521,7 @@ class StreamPipeline:
         while not self.frames_queue.empty():
             try: self.frames_queue.get_nowait(); self.frames_queue.task_done()
             except queue.Empty: break
-        self._prev_processed_image = None # Сброс для следующей сессии
+        self._last_sent_image = None # Сброс для следующей сессии
         self._log("Активная сессия очищена.")
 
     def start_pipeline_manager(self):
