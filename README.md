@@ -37,7 +37,7 @@ This project demonstrates streaming visual data in real-time from a PC to an ESP
 
 ### PC (Server)
 
-* **Python:** Version 3.7 or higher recommended.
+* **Python:** Version 3.12.
 * **Pip:** Python package installer (usually comes with Python).
 * **Python Libraries:** Install using `pip install -r requirements.txt`. Key libraries include:
     * `mss`: For efficient cross-platform screen capture.

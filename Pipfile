@@ -16,7 +16,6 @@ prometheus-client = "*"
 pyyaml = "*"
 pygame = "*"
 pygetwindow = "*"
-numba = "*"
 
 [dev-packages]
 
