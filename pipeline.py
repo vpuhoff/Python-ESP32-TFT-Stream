@@ -16,6 +16,7 @@ from bios_drawer import draw_bios_on_image
 from cpu_monitor_generator import CpuMonitorGenerator
 from prometheus_monitor_generator import PrometheusMonitorGenerator
 from window_capture import WindowScreenshotter
+from udp_transport import UdpFrameSender
 
 # from graphics_engine import MonitorGraphicsEngine # Если используется напрямую
 
@@ -51,6 +52,7 @@ class StreamPipeline:
 
         self.server_socket = None # Серверный сокет для прослушивания
         self.client_connection = None # Активное соединение с клиентом
+        self._udp_sender = None # Отправка кадров по UDP, если её поддерживает прошивка
         self.manager_thread = None # Поток, в котором выполняется _listening_loop
 
         self._generator_thread = None # Поток для _generator_loop
@@ -377,6 +379,8 @@ class StreamPipeline:
                     last_exact_refresh_time = loop_processing_start_time
 
                 dirty_rects_list = list(self._find_dirty_rects(self._last_sent_image, img_resized, diff_threshold))
+                if self._udp_sender:
+                    dirty_rects_list += self._udp_sender.take_lost_rects(dirty_rects_list)
 
                 socket_error_this_frame = False
                 chunks_sent_this_frame = 0
@@ -385,7 +389,12 @@ class StreamPipeline:
                 if dirty_rects_list:
                     frame_rgb565 = self._image_to_rgb565(img_resized)
                     send_duration_this_frame_start = time.monotonic()
-                    for x, y, w, h in dirty_rects_list:
+                    if self._udp_sender:
+                        packet_sizes = self._udp_sender.send_frame(frame_rgb565, dirty_rects_list)
+                        chunks_sent_this_frame = len(packet_sizes)
+                        for packet_size in packet_sizes:
+                            self.metrics['packet_size_bytes'].labels(pipeline_name=self.name).observe(packet_size)
+                    for x, y, w, h in (dirty_rects_list if not self._udp_sender else ()):
                         full_rect_data_size = w * h * 2
                         if full_rect_data_size > max_chunk_data:
                             bytes_per_row = w * 2
@@ -466,6 +475,7 @@ class StreamPipeline:
                 continue 
             except socket.error as e: 
                 self._log(f"Ошибка сокета в цикле потребителя: {e}. Остановка потребителя для текущей сессии.", "WARN")
+                if self._udp_sender: self.metrics['connection_errors_total'].labels(pipeline_name=self.name).inc()
                 self.metrics['consumer_calculated_fps'].labels(pipeline_name=self.name).set(0)
                 break 
             except Exception as e:
@@ -494,6 +504,10 @@ class StreamPipeline:
             self._consumer_thread.join(timeout=3) 
             if self._consumer_thread.is_alive(): self._log("Поток потребителя не остановился.", "WARN")
         self._consumer_thread = None 
+
+        if self._udp_sender:
+            self._udp_sender.close()
+        self._udp_sender = None
 
         if self.client_connection:
             try:
@@ -579,6 +593,11 @@ class StreamPipeline:
                 self.metrics['reconnections_total'].labels(pipeline_name=self.name).inc()
 
                 self.pipeline_internal_stop_event.clear()
+
+                if self.config.get('udp_enabled', True):
+                    self._udp_sender = UdpFrameSender.handshake(
+                        self.client_connection, self.config.get('udp_max_rate_kbps', 2200) * 1000)
+                self._log("Передача кадров по " + ("UDP." if self._udp_sender else "TCP."))
 
                 if not self._initialize_generator_instance():
                     self._log("Не удалось инициализировать экземпляр генератора. Закрытие соединения.", "ERROR")

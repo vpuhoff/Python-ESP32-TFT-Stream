@@ -1,6 +1,6 @@
 # ESP32-C3 Real-time Screen/Data Streaming Client/Server
 
-This project demonstrates streaming visual data in real-time from a PC to an ESP32-C3 microcontroller equipped with a TFT display. The multi-threaded Python server on the PC can capture a selected screen region or generate various data visualizations (like a BIOS-style screen, CPU monitor, or Prometheus metrics dashboard). An Arduino sketch on the ESP32-C3 receives and renders this stream over a TCP connection. Differential updates with an adaptive threshold are used to minimize latency and bandwidth, optimizing for visual quality versus frame rate. Server-side color correction options are included for better display fidelity.
+This project demonstrates streaming visual data in real-time from a PC to an ESP32-C3 microcontroller equipped with a TFT display. The multi-threaded Python server on the PC can capture a selected screen region or generate various data visualizations (like a BIOS-style screen, CPU monitor, or Prometheus metrics dashboard). An Arduino sketch on the ESP32-C3 receives and renders this stream over Wi-Fi (UDP with loss recovery, or plain TCP). Differential updates with an adaptive threshold are used to minimize latency and bandwidth, optimizing for visual quality versus frame rate. Server-side color correction options are included for better display fidelity.
 
 * Wiki: [https://deepwiki.com/vpuhoff/Python-ESP32-TFT-Stream](https://deepwiki.com/vpuhoff/Python-ESP32-TFT-Stream/1-overview)
 
@@ -12,7 +12,7 @@ This project demonstrates streaming visual data in real-time from a PC to an ESP
     * Generates and streams a real-time CPU usage monitor.
     * Generates and streams a dashboard of system metrics collected from a Prometheus instance.
 * Displays the stream on an ESP32-C3 driven TFT screen (using the TFT_eSPI library).
-* Uses TCP for communication with `TCP_NODELAY` enabled for potentially lower latency.
+* Sends frames over UDP with recovery of lost packets: about 9 full-screen updates per second on ESP32-C3 versus about 2 over TCP, whose receive window is only 5760 bytes. TCP carries acknowledgements and is the automatic fallback for firmware without UDP support. See `udp_transport.py` for the protocol and `udp_enabled` / `udp_max_rate_kbps` in `config.yaml`.
 * **Advanced Differential Updates:**
     * Implements differential updates (sending only changed screen regions).
     * Features an **adaptive threshold** for `dirty_rect` detection, dynamically balancing image quality and frame rate based on processing performance.
@@ -144,10 +144,10 @@ This project demonstrates streaming visual data in real-time from a PC to an ESP
             * Changed regions are converted to RGB565.
             * Large updates are chunked.
             * Headers (X, Y, W, H, DataLen) are packed.
-            * Packets sent via TCP to ESP32.
+            * Packets sent to ESP32 via UDP (port 8889 on the board), or via TCP if the firmware does not support UDP.
         * **Adaptive Threshold Control:** Adjusts the `dirty_rect` threshold to maintain a target FPS.
 3.  **Reception & Rendering (ESP32):**
-    * Client reads TCP stream, parses header, reads pixel data.
+    * Client receives packets, parses the header and draws the pixel data. For UDP it reports missing packets after each frame, and the server resends those areas.
     * `TFT_eSPI.pushImage()` renders data.
 4.  **Connection Management (ESP32):** Handles connection state and retries.
 5.  **Server Performance Monitoring (Python):** `prometheus-client` exposes internal metrics (stage durations, FPS, threshold, queue size, etc.).

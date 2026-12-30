@@ -1,6 +1,7 @@
 #include <SPI.h>
 #include <TFT_eSPI.h> // Используем библиотеку TFT_eSPI
 #include <WiFi.h>     // Библиотека для работы с Wi-Fi
+#include <lwip/sockets.h>
 
 // Создание объекта TFT_eSPI
 TFT_eSPI tft = TFT_eSPI();
@@ -27,6 +28,29 @@ const size_t PIXEL_BUFFER_SIZE = 10 * 1024; // 10 КБайт
 uint8_t pixelBuffer[PIXEL_BUFFER_SIZE];
 // -----------------------------------------
 
+// --- Прием кадров по UDP (протокол описан в udp_transport.py) ---
+// Окно приема TCP на ESP32 всего 5760 байт, UDP работает в несколько раз быстрее.
+// TCP остается для подтверждений и для серверов без поддержки UDP.
+const uint16_t UDP_PORT = 8889;
+const size_t UDP_HEADER_SIZE = 16;
+const uint16_t UDP_END_OF_FRAME = 0xFFFF;
+const uint16_t UDP_MAX_PACKETS = 512; // Максимум пакетов в кадре
+const size_t UDP_MAX_PACKET_SIZE = 1420;
+const int UDP_QUEUE_LENGTH = 64; // Около 90 КБ: пакеты копятся здесь, пока рисуется экран
+struct UdpPacket {
+    uint16_t size;
+    uint8_t data[UDP_MAX_PACKET_SIZE] __attribute__((aligned(4)));
+};
+QueueHandle_t udpFreePackets = nullptr;
+QueueHandle_t udpReadyPackets = nullptr;
+int udpSocket = -1;
+uint16_t udpToken = 0;       // Метка сессии: отсекает опоздавшие пакеты прошлого подключения
+bool udpHasFrame = false;
+uint16_t udpFrame = 0;
+uint16_t udpTotal = 0;
+bool udpReceived[UDP_MAX_PACKETS];
+// ----------------------------------------------------------------
+
 // --- Счетчик неудачных подключений ---
 int connection_failure_count = 0;
 const int MAX_CONNECTION_FAILURES = 10; // Порог для перерисовки
@@ -50,6 +74,9 @@ const int value_x_offset = 120; // X-позиция значений в лево
 
 // --- Объявления функций ---
 void draw_bios_screen();
+void udpBegin();
+void udpHello();
+bool udpProcessPacket();
 bool readExact(WiFiClient& client, uint8_t* buf, size_t count, uint32_t timeout_ms = 2000);
 
 // =========================================================================
@@ -107,6 +134,8 @@ void setup() {
     }
     // --------------------------
 
+    udpBegin();
+
     // Отрисовка начального экрана BIOS
     Serial.print("Drawing initial BIOS screen...");
     draw_bios_screen();
@@ -119,6 +148,9 @@ void setup() {
 // ===                           LOOP                                    ===
 // =========================================================================
 void loop() {
+    // 0. Пока идут пакеты UDP, обрабатываем их без лишних проверок TCP
+    if (udpProcessPacket()) return;
+
     // 1. Проверяем и устанавливаем соединение с сервером
     if (!client.connected()) {
 
@@ -135,6 +167,7 @@ void loop() {
             client.setNoDelay(true);
             client.setTimeout(5);     
             Serial.println("Connected to server!");
+            udpHello();
             // УСПЕХ: Сброс счетчика неудач
             connection_failure_count = 0;
             // Опционально: Запросить полный кадр при подключении, если сервер это умеет
@@ -260,6 +293,119 @@ void loop() {
     }
 
      yield(); // Даем шанс поработать другим процессам (WiFi и т.д.)
+}
+
+// =========================================================================
+// ===                        Прием кадров по UDP                        ===
+// =========================================================================
+// Отдельная задача забирает пакеты из сети: буфер lwIP вмещает всего 6 штук
+void udpReceiveTask(void*) {
+    UdpPacket* packet;
+    while (true) {
+        xQueueReceive(udpFreePackets, &packet, portMAX_DELAY);
+        int size;
+        while ((size = recv(udpSocket, packet->data, UDP_MAX_PACKET_SIZE, 0)) <= 0) delay(10);
+        packet->size = size;
+        xQueueSend(udpReadyPackets, &packet, portMAX_DELAY);
+    }
+}
+
+void udpBegin() {
+    UdpPacket* packets = (UdpPacket*)malloc(sizeof(UdpPacket) * UDP_QUEUE_LENGTH);
+    udpFreePackets = xQueueCreate(UDP_QUEUE_LENGTH, sizeof(UdpPacket*));
+    udpReadyPackets = xQueueCreate(UDP_QUEUE_LENGTH, sizeof(UdpPacket*));
+    if (!packets || !udpFreePackets || !udpReadyPackets) {
+        Serial.println("Not enough memory for UDP, using TCP only.");
+        return;
+    }
+    for (int i = 0; i < UDP_QUEUE_LENGTH; i++) {
+        UdpPacket* packet = &packets[i];
+        xQueueSend(udpFreePackets, &packet, 0);
+    }
+
+    udpSocket = socket(AF_INET, SOCK_DGRAM, 0);
+    if (udpSocket < 0) return;
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(UDP_PORT);
+    address.sin_addr.s_addr = INADDR_ANY;
+    if (bind(udpSocket, (sockaddr*)&address, sizeof(address)) < 0) {
+        close(udpSocket);
+        udpSocket = -1;
+        return;
+    }
+    // Приоритет выше, чем у loop(), который рисует
+    xTaskCreate(udpReceiveTask, "udp_rx", 3072, nullptr, 5, nullptr);
+}
+
+// Сообщает серверу, что плата принимает UDP
+void udpHello() {
+    if (udpSocket < 0) return;
+    udpToken = (uint16_t)esp_random();
+    udpHasFrame = false;
+    uint8_t hello[8] = {'U', 'D', 'P', '1',
+                        (uint8_t)(UDP_PORT >> 8), (uint8_t)UDP_PORT,
+                        (uint8_t)(udpToken >> 8), (uint8_t)udpToken};
+    client.write(hello, sizeof(hello));
+}
+
+// Отвечает номерами недостающих пакетов текущего кадра
+void udpSendAck() {
+    static uint8_t ack[5 + 2 * UDP_MAX_PACKETS];
+    uint16_t count = 0;
+    for (uint16_t i = 0; i < udpTotal; i++) {
+        if (udpReceived[i]) continue;
+        ack[5 + 2 * count] = i >> 8;
+        ack[6 + 2 * count] = i;
+        count++;
+    }
+    ack[0] = 'A';
+    ack[1] = udpFrame >> 8;
+    ack[2] = udpFrame;
+    ack[3] = count >> 8;
+    ack[4] = count;
+    client.write(ack, 5 + 2 * count);
+}
+
+void udpHandlePacket(uint8_t* data, size_t size) {
+    if (size < UDP_HEADER_SIZE) return;
+    uint16_t field[8]; // метка, кадр, номер, всего, x, y, w, h
+    for (int i = 0; i < 8; i++) field[i] = ((uint16_t)data[2 * i] << 8) | data[2 * i + 1];
+    uint16_t frame = field[1], seq = field[2], total = field[3];
+    uint16_t x = field[4], y = field[5], w = field[6], h = field[7];
+    if (field[0] != udpToken || total == 0 || total > UDP_MAX_PACKETS) return;
+
+    if (!udpHasFrame || (int16_t)(frame - udpFrame) > 0) { // Начался новый кадр
+        udpHasFrame = true;
+        udpFrame = frame;
+        udpTotal = total;
+        memset(udpReceived, 0, sizeof(udpReceived));
+    } else if (frame != udpFrame) {
+        return; // Опоздавший пакет старого кадра
+    }
+
+    if (seq == UDP_END_OF_FRAME) {
+        udpSendAck();
+        return;
+    }
+    if (seq >= udpTotal || udpReceived[seq]) return;
+    if (w == 0 || h == 0 || x + w > tft.width() || y + h > tft.height()) return;
+    if (size != UDP_HEADER_SIZE + (uint32_t)w * h * 2) return;
+
+    tft.startWrite();
+    tft.pushImage(x, y, w, h, (uint16_t*)(data + UDP_HEADER_SIZE));
+    tft.endWrite();
+    udpReceived[seq] = true;
+}
+
+// Обрабатывает один пакет. Возвращает false, если пакетов нет
+bool udpProcessPacket() {
+    if (udpSocket < 0) return false;
+    UdpPacket* packet;
+    if (xQueueReceive(udpReadyPackets, &packet, 0) != pdTRUE) return false;
+    udpHandlePacket(packet->data, packet->size);
+    xQueueSend(udpFreePackets, &packet, 0);
+    return true;
 }
 
 // =========================================================================
