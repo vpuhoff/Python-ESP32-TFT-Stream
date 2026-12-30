@@ -1,123 +1,179 @@
-from PIL import Image
+# window_capture.py
+"""Список открытых окон и захват выбранного окна."""
+import sys
+import time
+from dataclasses import dataclass
+
 import mss
-import pygetwindow as gw
+from PIL import Image, ImageDraw, ImageFont
+
+IS_WINDOWS = sys.platform == 'win32'
+if IS_WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+    import psutil
+    import win32gui
+    import win32process
+else:
+    import pygetwindow as gw
+
+_DWMWA_EXTENDED_FRAME_BOUNDS = 9
+_DWMWA_CLOAKED = 14
+_SYSTEM_WINDOW_CLASSES = {'Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd'}
+
+
+@dataclass(frozen=True)
+class WindowInfo:
+    handle: object
+    title: str
+    process: str      # имя исполняемого файла; пусто, если неизвестно
+    minimized: bool
+
+
+def _is_cloaked(handle):
+    """Окно формально видимо, но не показывается (например, свёрнутое приложение UWP)."""
+    value = wintypes.DWORD()
+    ctypes.windll.dwmapi.DwmGetWindowAttribute(
+        wintypes.HWND(handle), _DWMWA_CLOAKED, ctypes.byref(value), ctypes.sizeof(value))
+    return bool(value.value)
+
+
+def _process_name(handle):
+    try:
+        return psutil.Process(win32process.GetWindowThreadProcessId(handle)[1]).name()
+    except (psutil.Error, ValueError):
+        return ''
+
+
+def list_windows():
+    """Открытые окна с заголовком; свёрнутые в конце списка."""
+    if not IS_WINDOWS:
+        windows = [WindowInfo(w, w.title, '', bool(w.isMinimized)) for w in gw.getAllWindows() if w.title]
+    else:
+        handles = []
+        win32gui.EnumWindows(lambda handle, _: handles.append(handle), None)
+        windows = []
+        for handle in handles:
+            title = win32gui.GetWindowText(handle)
+            if not title or not win32gui.IsWindowVisible(handle) or _is_cloaked(handle):
+                continue
+            if win32gui.GetClassName(handle) in _SYSTEM_WINDOW_CLASSES:
+                continue
+            windows.append(WindowInfo(handle, title, _process_name(handle), bool(win32gui.IsIconic(handle))))
+    return sorted(windows, key=lambda window: window.minimized)
+
+
+def _window_exists(handle):
+    if IS_WINDOWS:
+        return bool(win32gui.IsWindow(handle) and win32gui.IsWindowVisible(handle))
+    return any(window == handle for window in gw.getAllWindows())
+
+
+def _window_bounds(handle):
+    """Область экрана с окном без невидимых рамок. None, если окно свёрнуто."""
+    if not IS_WINDOWS:
+        if handle.isMinimized:
+            return None
+        left, top, right, bottom = handle.left, handle.top, handle.right, handle.bottom
+    else:
+        if win32gui.IsIconic(handle):
+            return None
+        rect = wintypes.RECT()
+        failed = ctypes.windll.dwmapi.DwmGetWindowAttribute(
+            wintypes.HWND(handle), _DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(rect), ctypes.sizeof(rect))
+        if failed:
+            left, top, right, bottom = win32gui.GetWindowRect(handle)
+        else:
+            left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
+    if right <= left or bottom <= top:
+        return None
+    return {'left': left, 'top': top, 'width': right - left, 'height': bottom - top}
+
+
+def grab_region(region=None):
+    """Снимок области экрана; None означает весь рабочий стол."""
+    with mss.mss() as sct:
+        shot = sct.grab(region or sct.monitors[0])
+        return Image.frombytes('RGB', shot.size, shot.bgra, 'raw', 'BGRX')
+
+
+def grab_window(handle):
+    """Снимок окна или None, если оно закрыто или свёрнуто."""
+    if not _window_exists(handle):
+        return None
+    bounds = _window_bounds(handle)
+    return grab_region(bounds) if bounds else None
+
+
+def fit_image(image, size, crop_alignment='center'):
+    """Обрезает изображение под пропорции size и масштабирует."""
+    width, height = image.size
+    target_aspect = size[0] / size[1]
+    if abs(width / height - target_aspect) > 0.01:
+        if width / height > target_aspect:
+            new_width = max(1, int(height * target_aspect))
+            left = {'left': 0, 'right': width - new_width}.get(crop_alignment, (width - new_width) // 2)
+            image = image.crop((left, 0, left + new_width, height))
+        else:
+            new_height = max(1, int(width / target_aspect))
+            top = (height - new_height) // 2
+            image = image.crop((0, top, width, top + new_height))
+    return image.resize(size, Image.Resampling.LANCZOS)
+
 
 class WindowScreenshotter:
     """
-    Класс для создания скриншотов определенного окна.
-    Размер скриншота может быть изменен до размера переданного объекта Image.
-    """
-    resolution = (320, 240)  # Размер по умолчанию для скриншотов
-    
-    def __init__(self, window_title=None, crop_alignment='center'):
-        """
-        Инициализирует класс для захвата скриншотов.
+    Рисует на кадре содержимое окна.
 
-        Args:
-            window_title (str, optional): Заголовок окна для захвата.
-            crop_alignment (str): Способ выравнивания и обрезки, если пропорции
-                не совпадают. Может быть 'left', 'center' или 'right'.
-        """
+    Окно ищется по заголовку (и процессу, если он задан). Найденное окно запоминается,
+    поэтому смена заголовка, например при переключении вкладки, захват не прерывает.
+    """
+    SEARCH_INTERVAL = 0.5  # как часто искать пропавшее окно, сек
+
+    def __init__(self, window_title=None, crop_alignment='center', window_process=None,
+                 fallback_to_desktop=True, window_handle=None, resolution=(320, 240)):
         self.window_title = window_title
-        self.window = None
-        self.crop_alignment = crop_alignment # Теперь это свойство класса
+        self.window_process = window_process
+        self.crop_alignment = crop_alignment
+        self.fallback_to_desktop = fallback_to_desktop
+        self.resolution = resolution
+        self._handle = window_handle
+        self._last_search_time = None
 
     def _find_window(self):
-        """
-        Внутренний метод для поиска нужного окна по заголовку.
-        """
-        if not self.window_title:
+        if self._handle is not None and _window_exists(self._handle):
+            return self._handle
+        self._handle = None
+        now = time.monotonic()
+        if not self.window_title or (self._last_search_time is not None
+                                     and now - self._last_search_time < self.SEARCH_INTERVAL):
             return None
+        self._last_search_time = now
+        title = self.window_title.casefold()
+        matches = [window for window in list_windows()
+                   if title in window.title.casefold()
+                   and (not self.window_process or window.process.casefold() == self.window_process.casefold())]
+        if matches:
+            matches.sort(key=lambda window: window.title.casefold() != title)  # точное совпадение первым
+            self._handle = matches[0].handle
+        return self._handle
 
-        try:
-            windows = gw.getWindowsWithTitle(self.window_title)
-            if not windows:
-                return None
-            self.window = windows[0]
-            return self.window
+    def draw_frame(self, target_image):
+        handle = self._find_window()
+        screenshot = None
+        if handle is not None:
+            screenshot = grab_window(handle)
+        if screenshot is None and self.fallback_to_desktop:
+            screenshot = grab_region()
+        if screenshot is None:
+            message = 'Окно свёрнуто' if handle is not None else 'Окно не найдено'
+            self._draw_message(target_image, message)
+            return
+        target_image.paste(fit_image(screenshot, target_image.size, self.crop_alignment), (0, 0))
 
-        except gw.PyGetWindowException as e:
-            print(f"Произошла ошибка при поиске окна: {e}")
-            return None
-
-    def draw_frame(self, target_image=None):
-        """
-        Выполняет скриншот заданного окна и, при необходимости,
-        изменяет его размер до размера переданного target_image.
-
-        Args:
-            target_image (PIL.Image.Image, optional): Объект Pillow Image,
-                чей размер будет использован для изменения размера скриншота.
-                Если None, размер скриншота не меняется.
-
-        Returns:
-            PIL.Image.Image: Объект Pillow Image со скриншотом или None в случае ошибки.
-        """
-        with mss.mss() as sct:
-            self._find_window()
-            
-            if self.window:
-                bbox = {
-                    "top": self.window.top,
-                    "left": self.window.left,
-                    "width": self.window.width,
-                    "height": self.window.height
-                }
-            else:
-                bbox = sct.monitors[0]
-
-            try:
-                sct_img = sct.grab(bbox)
-                screenshot = Image.frombytes("RGB", sct_img.size, sct_img.bgra, "raw", "BGRX")
-                
-                if target_image:
-                    target_width, target_height = target_image.size
-                    shot_width, shot_height = screenshot.size
-                    
-                    target_aspect = target_width / target_height
-                    shot_aspect = shot_width / shot_height
-                    
-                    if abs(target_aspect - shot_aspect) > 0.01:
-                        if shot_aspect > target_aspect:
-                            new_width = int(shot_height * target_aspect)
-                            if self.crop_alignment == 'left':
-                                crop_box = (0, 0, new_width, shot_height)
-                            elif self.crop_alignment == 'right':
-                                crop_box = (shot_width - new_width, 0, shot_width, shot_height)
-                            else: # 'center'
-                                left = (shot_width - new_width) // 2
-                                crop_box = (left, 0, left + new_width, shot_height)
-                        else:
-                            new_height = int(shot_width / target_aspect)
-                            top = (shot_height - new_height) // 2
-                            crop_box = (0, top, shot_width, top + new_height)
-                            
-                        screenshot = screenshot.crop(crop_box)
-                    
-                    screenshot = screenshot.resize((target_width, target_height), Image.Resampling.LANCZOS)
-                    target_image.paste(screenshot, (0, 0))
-                
-                return screenshot
-            except Exception as e:
-                print(f"Произошла ошибка при создании скриншота: {e}")
-                return None
-
-### Пример использования
-if __name__ == "__main__":
-    DEFAULT_CANVAS_RESOLUTION = (320, 240)
-    
-    # Создаем скриншотер с обрезкой по центру
-    screenshotter_center = WindowScreenshotter(window_title='Visual Studio Code', crop_alignment='center')
-    generated_image_center = Image.new('RGB', DEFAULT_CANVAS_RESOLUTION)
-    screenshot_center = screenshotter_center.draw_frame(target_image=generated_image_center)
-    if screenshot_center:
-        screenshot_center.save("screenshot_center.png")
-        print("Скриншот с обрезкой по центру сохранен.")
-
-    # Создаем скриншотер с обрезкой слева
-    screenshotter_left = WindowScreenshotter(window_title='Visual Studio Code', crop_alignment='left')
-    generated_image_left = Image.new('RGB', DEFAULT_CANVAS_RESOLUTION)
-    screenshot_left = screenshotter_left.draw_frame(target_image=generated_image_left)
-    if screenshot_left:
-        screenshot_left.save("screenshot_left.png")
-        print("Скриншот с обрезкой слева сохранен.")
+    @staticmethod
+    def _draw_message(image, message):
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((0, 0, *image.size), fill=(17, 19, 24))
+        font = ImageFont.load_default(size=max(10, image.size[1] // 12))
+        draw.text((image.size[0] / 2, image.size[1] / 2), message, font=font, fill=(170, 175, 190), anchor='mm')

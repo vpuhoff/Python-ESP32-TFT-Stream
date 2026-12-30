@@ -16,6 +16,7 @@ prometheus-client = "*"
 pyyaml = "*"
 pygame = "*"
 pygetwindow = "*"
+flet = {extras = ["desktop"], version = "~=1.2.3"}
 
 [dev-packages]
 

@@ -98,15 +98,13 @@ class CpuMonitorGenerator:
         print(f"CpuMonitorGenerator initialized. Cores: {self.num_cores}, CPU: {self._cpu_name}")
 
     def _load_font(self, font_size):
-        """Загружает шрифт, выбрасывает исключение при ошибке."""
-        try:
-            return ImageFont.truetype(self._font_path, font_size)
-        except IOError:
-            print(f"Критическая ошибка: Шрифт '{self._font_path}' не найден.")
-            raise # Перевыбрасываем исключение
-        except ImportError:
-             print(f"Критическая ошибка: Pillow не смог загрузить TTF шрифты.")
-             raise # Перевыбрасываем исключение
+        """Загружает шрифт; если его нет, берёт Arial, а затем встроенный шрифт Pillow."""
+        for path in (self._font_path, "arial.ttf"):
+            try:
+                return ImageFont.truetype(path, font_size)
+            except OSError:
+                print(f"Предупреждение: шрифт '{path}' не найден.")
+        return ImageFont.load_default(size=font_size)
 
     def _fetch_cpu_name(self):
         """Пытается получить маркетинговое имя ЦП."""

@@ -1,0 +1,109 @@
+# app.py
+"""Display Hub: приложение для управления трансляцией на дисплей ESP32."""
+import asyncio
+import os
+import traceback
+
+import flet as ft
+
+from config_loader import DEFAULT_CONFIG_FILE_PATH
+from event_log import EVENT_LOG
+from pipeline_manager import PipelineManager
+from ui.components import BACKGROUND, BORDER, ERROR, build_theme
+from ui.display_page import DisplayPage
+from ui.log_page import LogPage
+from ui.settings_page import SettingsPage
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+REFRESH_INTERVAL = 0.25
+
+
+class DisplayHub:
+    def __init__(self, page, manager):
+        self.page = page
+        self.manager = manager
+        self.display_page = DisplayPage(manager)
+        self.log_page = LogPage()
+        self.settings_page = SettingsPage(manager, on_saved=self.display_page.load)
+        self.pages = [self.display_page, self.log_page, self.settings_page]
+        self.current = 0
+
+        self.rail = ft.NavigationRail(
+            selected_index=0, label_type=ft.NavigationRailLabelType.ALL, bgcolor=BACKGROUND, min_width=92,
+            destinations=[
+                ft.NavigationRailDestination(icon=ft.Icons.SMART_DISPLAY_OUTLINED,
+                                             selected_icon=ft.Icons.SMART_DISPLAY, label='Дисплей'),
+                ft.NavigationRailDestination(icon=ft.Icons.EVENT_NOTE_OUTLINED,
+                                             selected_icon=ft.Icons.EVENT_NOTE, label='Журнал'),
+                ft.NavigationRailDestination(icon=ft.Icons.TUNE, label='Настройки'),
+            ],
+            on_change=self._navigate)
+        self.body = ft.Container(self.pages[0], expand=True, padding=24)
+
+    def build(self):
+        page = self.page
+        page.title = 'Display Hub'
+        page.theme_mode = ft.ThemeMode.DARK
+        page.theme = page.dark_theme = build_theme()
+        page.bgcolor = BACKGROUND
+        page.padding = 0
+        page.window.width, page.window.height = 1000, 860
+        page.window.min_width, page.window.min_height = 620, 520
+        page.window.icon = os.path.join(BASE_DIR, 'assets', 'icon.ico')
+        page.window.prevent_close = True
+        page.window.on_event = self._window_event
+        page.add(ft.Row([self.rail, ft.VerticalDivider(width=1, color=BORDER), self.body], spacing=0, expand=True,
+                        vertical_alignment=ft.CrossAxisAlignment.STRETCH))
+        page.run_task(self._refresh_loop)
+
+    def show(self, index):
+        self.current = self.rail.selected_index = index
+        if self.pages[index] is self.settings_page:
+            self.settings_page.load()
+        self.body.content = self.pages[index]
+        self.page.update()
+
+    def _navigate(self, _):
+        self.show(self.rail.selected_index)
+
+    async def _refresh_loop(self):
+        last_error = None
+        while True:
+            try:
+                await self.pages[self.current].refresh()
+                last_error = None
+            except Exception as error:  # сбой обновления не должен останавливать интерфейс
+                if repr(error) != last_error:
+                    last_error = repr(error)
+                    traceback.print_exc()
+            await asyncio.sleep(REFRESH_INTERVAL)
+
+    async def _window_event(self, event):
+        if event.type == ft.WindowEventType.CLOSE:
+            await asyncio.to_thread(self.manager.shutdown)
+            await self.page.window.destroy()
+
+
+def main(page):
+    config_path = os.environ.get('APP_CONFIG_FILE', os.path.join(BASE_DIR, DEFAULT_CONFIG_FILE_PATH))
+    try:
+        manager = PipelineManager(config_path)
+        if not manager.configs:
+            raise ValueError('в файле нет ни одного дисплея (раздел pipelines)')
+    except Exception as error:
+        page.title = 'Display Hub'
+        page.theme_mode = ft.ThemeMode.DARK
+        page.add(ft.Text('Не удалось прочитать настройки', size=22),
+                 ft.Text(f'{config_path}\n{error}', color=ERROR, selectable=True))
+        return None
+
+    hub = DisplayHub(page, manager)
+    hub.build()
+    EVENT_LOG.add('INFO', 'Приложение', 'Display Hub запущен')
+    page.run_thread(manager.start_exporter)
+    page.run_thread(manager.start)
+    return hub
+
+
+if __name__ == '__main__':
+    ft.run(main, assets_dir=os.path.join(BASE_DIR, 'assets'))

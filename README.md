@@ -6,7 +6,9 @@ This project demonstrates streaming visual data in real-time from a PC to an ESP
 
 ## Features
 
+* **Desktop app (Display Hub):** live preview of the display, connection status, choice of the image source and window, event log and settings.
 * **Multiple Stream Sources:**
+    * Streams the window of a chosen program.
     * Streams a selected screen region from a PC (Windows/macOS/Linux).
     * Generates and streams a pseudo BIOS/POST screen.
     * Generates and streams a real-time CPU usage monitor.
@@ -40,6 +42,7 @@ This project demonstrates streaming visual data in real-time from a PC to an ESP
 * **Python:** Version 3.12.
 * **Pip:** Python package installer (usually comes with Python).
 * **Python Libraries:** Install using `pip install -r requirements.txt`. Key libraries include:
+    * `flet`: For the desktop app.
     * `mss`: For efficient cross-platform screen capture.
     * `Pillow`: For image manipulation (resizing, format conversion, drawing).
     * `numpy`: For efficient numerical operations (used in color correction and optimized diffing).
@@ -112,7 +115,13 @@ This project demonstrates streaming visual data in real-time from a PC to an ESP
 
 1.  **Network:** Ensure the PC and ESP32-C3 are connected to the same Wi-Fi network. It's recommended to assign a static IP address to the PC running the server.
 2.  **(Optional) Prometheus Setup**: If using `PROMETHEUS_MONITOR` mode, ensure your Prometheus instance is running and scraping the necessary exporters.
-3.  **Start Server:** Open a terminal or command prompt on your PC, navigate to the script directory, and run the server:
+3.  **Start Server:** Open a terminal or command prompt on your PC, navigate to the script directory, and run the desktop app:
+    ```bash
+    python app.py
+    ```
+    On the first start Flet downloads its desktop client, so an internet connection is needed once. Streaming starts together with the app and stops when its window is closed. Changes made in the app are saved to `config.yaml`; comments in the file are kept. The app manages the first display from `pipelines`.
+
+    To run without a window, or to serve several displays, use the console server instead (not both at once, they use the same ports):
     ```bash
     python server.py
     ```

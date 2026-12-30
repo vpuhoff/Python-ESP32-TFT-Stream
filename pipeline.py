@@ -1,5 +1,6 @@
 # pipeline.py
 import socket
+import sys
 import threading
 import queue
 import time
@@ -7,6 +8,7 @@ from PIL import Image, ImageDraw # ImageDraw для заглушки при ош
 import struct
 import numpy as np
 from collections import deque
+from dataclasses import dataclass
 import mss # Для SCREEN_CAPTURE
 
 
@@ -17,6 +19,7 @@ from cpu_monitor_generator import CpuMonitorGenerator
 from prometheus_monitor_generator import PrometheusMonitorGenerator
 from window_capture import WindowScreenshotter
 from udp_transport import UdpFrameSender
+from event_log import EVENT_LOG
 
 # from graphics_engine import MonitorGraphicsEngine # Если используется напрямую
 
@@ -33,6 +36,16 @@ def _build_bayer_matrix(order):
 _BAYER_8X8 = ((_build_bayer_matrix(3) + 0.5) / 64.0).astype(np.float32)
 # Максимальные уровни каналов R, G, B в RGB565
 _RGB565_MAX_LEVELS = np.array([31, 63, 31], dtype=np.float32)
+
+
+@dataclass(frozen=True)
+class PipelineStatus:
+    state: str              # 'waiting', 'connected' или 'error'
+    error: str | None
+    client_address: str | None
+    protocol: str | None    # 'UDP' или 'TCP'
+    fps: float              # кадров с изменениями в секунду, реально отправленных на плату
+    bytes_per_second: float
 
 
 class StreamPipeline:
@@ -67,15 +80,57 @@ class StreamPipeline:
 
         self._color_lut = self._build_color_lut()
 
-        self._log(f"Экземпляр Pipeline создан для порта {self.port}.")
+        # Состояние для приложения
+        self._pending_config = None # Новые настройки, применяются между сессиями клиента
+        self._error = None
+        self._client_address = None
+        self._sent_frames = deque(maxlen=200) # (время, байты) отправленных кадров
+
+        self._log(f"Экземпляр Pipeline создан для порта {self.port}.", "DEBUG")
 
     def _log(self, message, level="INFO"):
         """Логирование сообщений с именем пайплайна."""
         print(f"[{level}][{self.name}] {message}")
+        EVENT_LOG.add(level, self.name, message)
+
+    def get_status(self) -> PipelineStatus:
+        """Текущее состояние; можно вызывать из любого потока."""
+        window = 3.0
+        now = time.perf_counter()
+        recent = [size for sent_at, size in list(self._sent_frames) if now - sent_at <= window]
+        connected = self._client_address is not None
+        state = 'error' if self._error else 'connected' if connected else 'waiting'
+        protocol = ('UDP' if self._udp_sender else 'TCP') if connected else None
+        return PipelineStatus(state, self._error, self._client_address, protocol,
+                              len(recent) / window, sum(recent) / window)
+
+    def get_preview(self) -> Image.Image | None:
+        """Копия кадра, который сейчас на экране клиента."""
+        image = self._last_sent_image
+        return image.copy() if image is not None else None
+
+    def reconfigure(self, config):
+        """
+        Применяет новые настройки (кроме порта) без перезапуска сервера:
+        текущая сессия завершается, и плата сразу подключается снова.
+        """
+        self._pending_config = config
+        self.pipeline_internal_stop_event.set()
+
+    def _apply_pending_config(self):
+        config, self._pending_config = self._pending_config, None
+        if config is None:
+            return
+        self.config = config
+        self.name = config.get('name', 'UnnamedPipeline')
+        self._frame_processing_times_history = deque(maxlen=config.get('fps_history_size', 10))
+        self._color_lut = self._build_color_lut()
+        self._error = None
+        self._log("Настройки применены.")
 
     def _initialize_generator_instance(self):
         """Инициализирует или переинициализирует конкретный генератор изображений."""
-        self._log("Инициализация настроек для генератора...")
+        self._log("Инициализация настроек для генератора...", "DEBUG")
         source_mode = self.config['image_source_mode']
         generator_canvas_resolution = (self.config['target_width'], self.config['target_height'])
 
@@ -111,8 +166,14 @@ class StreamPipeline:
                     unit_font_size=self.config.get('prometheus_unit_font_size', 20),
                 )
             elif source_mode == "WINDOW_CAPTURE":
-                self._generator_instance = WindowScreenshotter(self.config.get('window_title', None),
-                                                               self.config.get('crop_alignment', 'left'))
+                self._generator_instance = WindowScreenshotter(
+                    window_title=self.config.get('window_title'),
+                    crop_alignment=self.config.get('crop_alignment', 'left'),
+                    window_process=self.config.get('window_process'),
+                    fallback_to_desktop=self.config.get('window_fallback_to_desktop', True),
+                    window_handle=self.config.get('window_handle'),
+                    resolution=generator_canvas_resolution
+                )
             elif source_mode == "SCREEN_CAPTURE": 
                 capture_region = self.config.get('capture_region')
                 if not capture_region:
@@ -124,7 +185,7 @@ class StreamPipeline:
             else:
                 self._log(f"Неподдерживаемый image_source_mode: {source_mode}", "ERROR")
                 return False
-            self._log(f"Настройки для генератора '{source_mode}' успешно подготовлены.")
+            self._log(f"Настройки для генератора '{source_mode}' успешно подготовлены.", "DEBUG")
             return True
         except Exception as e:
             self._log(f"КРИТИЧЕСКАЯ ОШИБКА подготовки генератора для '{source_mode}': {e}", "ERROR")
@@ -216,7 +277,7 @@ class StreamPipeline:
         return packet
 
     def _generator_loop(self):
-        self._log("Поток генератора запускается.")
+        self._log("Поток генератора запускается.", "DEBUG")
         
         source_mode = self.config['image_source_mode']
         sct_instance_local = None # Локальный экземпляр mss для этого потока
@@ -224,7 +285,7 @@ class StreamPipeline:
         if source_mode == "SCREEN_CAPTURE":
             try:
                 sct_instance_local = mss.mss()
-                self._log("Экземпляр MSS (sct) успешно создан в потоке генератора.")
+                self._log("Экземпляр MSS (sct) успешно создан в потоке генератора.", "DEBUG")
                 # Сохраняем ссылку, чтобы можно было закрыть в _cleanup_active_session, если поток аварийно завершится
                 self._sct_instance_local_to_generator_thread = sct_instance_local
             except Exception as e:
@@ -324,16 +385,16 @@ class StreamPipeline:
         if sct_instance_local: # Закрываем локальный экземпляр mss
             try:
                 sct_instance_local.close()
-                self._log("Локальный экземпляр MSS (sct) закрыт.")
+                self._log("Локальный экземпляр MSS (sct) закрыт.", "DEBUG")
             except Exception as e:
                 self._log(f"Ошибка при закрытии локального экземпляра MSS: {e}", "WARN")
         self._sct_instance_local_to_generator_thread = None # Сбрасываем ссылку
 
-        self._log("Поток генератора остановлен.")
+        self._log("Поток генератора остановлен.", "DEBUG")
 
     def _consumer_loop(self):
         """Цикл потока обработки и отправки кадров клиенту."""
-        self._log("Поток потребителя запускается.")
+        self._log("Поток потребителя запускается.", "DEBUG")
         self._last_sent_image = None
         self._current_dynamic_threshold = self.config.get('min_dirty_rect_threshold', 10)
         self._frame_processing_times_history.clear()
@@ -384,6 +445,7 @@ class StreamPipeline:
 
                 socket_error_this_frame = False
                 chunks_sent_this_frame = 0
+                bytes_sent_this_frame = 0
                 send_duration_this_frame_start = 0
 
                 if dirty_rects_list:
@@ -392,6 +454,7 @@ class StreamPipeline:
                     if self._udp_sender:
                         packet_sizes = self._udp_sender.send_frame(frame_rgb565, dirty_rects_list)
                         chunks_sent_this_frame = len(packet_sizes)
+                        bytes_sent_this_frame = sum(packet_sizes)
                         for packet_size in packet_sizes:
                             self.metrics['packet_size_bytes'].labels(pipeline_name=self.name).observe(packet_size)
                     for x, y, w, h in (dirty_rects_list if not self._udp_sender else ()):
@@ -414,6 +477,7 @@ class StreamPipeline:
                                     if not self.client_connection: raise socket.error("Client connection is None")
                                     self.client_connection.sendall(packet_to_send)
                                     chunks_sent_this_frame +=1
+                                    bytes_sent_this_frame += len(packet_to_send)
                                 except socket.error as e:
                                     self._log(f"Ошибка сокета при отправке чанка: {e}", "WARN")
                                     self.metrics['connection_errors_total'].labels(pipeline_name=self.name).inc()
@@ -427,6 +491,7 @@ class StreamPipeline:
                                 if not self.client_connection: raise socket.error("Client connection is None")
                                 self.client_connection.sendall(packet_to_send)
                                 chunks_sent_this_frame += 1
+                                bytes_sent_this_frame += len(packet_to_send)
                             except socket.error as e:
                                 self._log(f"Ошибка сокета при отправке региона: {e}", "WARN")
                                 self.metrics['connection_errors_total'].labels(pipeline_name=self.name).inc()
@@ -435,6 +500,7 @@ class StreamPipeline:
                     if socket_error_this_frame:
                         raise socket.error("Ошибка сокета при отправке данных кадра") 
 
+                    self._sent_frames.append((time.perf_counter(), bytes_sent_this_frame))
                     self.metrics['chunks_per_frame'].labels(pipeline_name=self.name).observe(chunks_sent_this_frame)
                     if send_duration_this_frame_start > 0 :
                         self.metrics['dirty_rects_send_duration_seconds'].labels(pipeline_name=self.name).observe(time.monotonic() - send_duration_this_frame_start)
@@ -485,22 +551,26 @@ class StreamPipeline:
                 self.metrics['consumer_calculated_fps'].labels(pipeline_name=self.name).set(0)
                 break
 
-        self._log("Поток потребителя остановлен.")
+        self._log("Поток потребителя остановлен.", "DEBUG")
 
     def _cleanup_active_session(self):
         """Останавливает внутренние потоки и закрывает клиентское соединение."""
-        self._log("Очистка активной сессии клиента...")
+        self._log("Очистка активной сессии клиента...", "DEBUG")
+        if self._client_address:
+            self._log("Клиент отключён.")
+        self._client_address = None
+        self._sent_frames.clear()
         if not self.pipeline_internal_stop_event.is_set():
             self.pipeline_internal_stop_event.set()
 
         if self._generator_thread and self._generator_thread.is_alive():
-            self._log("Ожидание остановки потока генератора...")
+            self._log("Ожидание остановки потока генератора...", "DEBUG")
             self._generator_thread.join(timeout=2)
             if self._generator_thread.is_alive(): self._log("Поток генератора не остановился.", "WARN")
         self._generator_thread = None 
 
         if self._consumer_thread and self._consumer_thread.is_alive():
-            self._log("Ожидание остановки потока потребителя...")
+            self._log("Ожидание остановки потока потребителя...", "DEBUG")
             self._consumer_thread.join(timeout=3) 
             if self._consumer_thread.is_alive(): self._log("Поток потребителя не остановился.", "WARN")
         self._consumer_thread = None 
@@ -512,41 +582,41 @@ class StreamPipeline:
         if self.client_connection:
             try:
                 self.client_connection.close()
-                self._log("Клиентское соединение закрыто.")
+                self._log("Клиентское соединение закрыто.", "DEBUG")
             except Exception as e:
                 self._log(f"Ошибка при закрытии клиентского соединения: {e}", "WARN")
         self.client_connection = None
         
         if self._generator_instance and hasattr(self._generator_instance, 'stop'):
             try:
-                self._log(f"Остановка экземпляра генератора ({type(self._generator_instance).__name__})...")
+                self._log(f"Остановка экземпляра генератора ({type(self._generator_instance).__name__})...", "DEBUG")
                 self._generator_instance.stop()
             except Exception as e: self._log(f"Ошибка при вызове stop() для экземпляра генератора: {e}", "WARN")
         self._generator_instance = None
 
         if self._sct_instance_local_to_generator_thread: # Проверяем и закрываем, если был создан
             try:
-                self._log("Закрытие локального экземпляра mss (если был)...")
+                self._log("Закрытие локального экземпляра mss (если был)...", "DEBUG")
                 self._sct_instance_local_to_generator_thread.close()
             except Exception as e: self._log(f"Ошибка при закрытии локального экземпляра sct: {e}", "WARN")
         self._sct_instance_local_to_generator_thread = None
         
-        self._log("Очистка очереди кадров...")
+        self._log("Очистка очереди кадров...", "DEBUG")
         while not self.frames_queue.empty():
             try: self.frames_queue.get_nowait(); self.frames_queue.task_done()
             except queue.Empty: break
         self._last_sent_image = None # Сброс для следующей сессии
-        self._log("Активная сессия очищена.")
+        self._log("Активная сессия очищена.", "DEBUG")
 
     def start_pipeline_manager(self):
         """Запускает основной цикл прослушивания и управления пайплайном в отдельном потоке."""
         self.manager_thread = threading.Thread(target=self._listening_loop, daemon=True, name=f"Manager_{self.name}")
         self.manager_thread.start()
-        self._log("Управляющий поток (менеджер пайплайна) запущен.")
+        self._log("Управляющий поток (менеджер пайплайна) запущен.", "DEBUG")
 
     def stop_pipeline_manager(self):
         """Инициирует полную остановку пайплайна (вызывается извне)."""
-        self._log("Получен внешний сигнал на полную остановку пайплайна.")
+        self._log("Получен внешний сигнал на полную остановку пайплайна.", "DEBUG")
         if not self.pipeline_internal_stop_event.is_set(): # Сигнал для generator/consumer
             self.pipeline_internal_stop_event.set()
         # global_server_stop_event уже должен быть установлен извне для остановки _listening_loop
@@ -554,42 +624,46 @@ class StreamPipeline:
         if self.server_socket: # Закрываем слушающий сокет, чтобы прервать accept
             try:
                 self.server_socket.close() 
-                self._log("Серверный (слушающий) сокет закрыт для прерывания accept.")
+                self._log("Серверный (слушающий) сокет закрыт для прерывания accept.", "DEBUG")
             except Exception as e:
                 self._log(f"Ошибка при закрытии серверного сокета во время остановки: {e}", "WARN")
         
     def join_manager_thread(self, timeout=None):
         """Ожидает завершения управляющего потока пайплайна (_listening_loop)."""
         if self.manager_thread and self.manager_thread.is_alive():
-            self._log(f"Ожидание завершения управляющего потока (timeout={timeout}s)...")
+            self._log(f"Ожидание завершения управляющего потока (timeout={timeout}s)...", "DEBUG")
             self.manager_thread.join(timeout=timeout)
             if self.manager_thread.is_alive():
                 self._log(f"Управляющий поток не завершился за {timeout}s.", "WARN")
             else:
-                self._log("Управляющий поток успешно завершен.")
+                self._log("Управляющий поток успешно завершен.", "DEBUG")
 
     def _listening_loop(self):
         """Основной цикл менеджера пайплайна."""
         self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # В Windows SO_REUSEADDR позволил бы двум серверам занять один порт
+        if sys.platform != 'win32':
+            self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server_socket.settimeout(1.0) 
 
         try:
             self.server_socket.bind(('', self.port))
             self.server_socket.listen(1)
-            self._log(f"Прослушивание порта {self.port} успешно запущено...")
+            self._log(f"Ждём подключения на порту {self.port}.")
         except Exception as e:
             self._log(f"КРИТИЧЕСКАЯ ОШИБКА: Не удалось забиндить или слушать порт {self.port}: {e}", "ERROR")
             if self.server_socket: self.server_socket.close() 
+            self._error = f"Порт {self.port} занят или недоступен"
             return 
 
         while not self.global_server_stop_event.is_set():
+            self._apply_pending_config()
             try:
                 self.client_connection, client_address = self.server_socket.accept()
                 self.client_connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self.client_connection.settimeout(self.config.get('socket_timeout', 2.0))
                 
-                self._log(f"Клиент {client_address} успешно подключен.")
+                self._log(f"Клиент {client_address[0]} подключён.")
                 self.metrics['reconnections_total'].labels(pipeline_name=self.name).inc()
 
                 self.pipeline_internal_stop_event.clear()
@@ -598,12 +672,17 @@ class StreamPipeline:
                     self._udp_sender = UdpFrameSender.handshake(
                         self.client_connection, self.config.get('udp_max_rate_kbps', 2200) * 1000)
                 self._log("Передача кадров по " + ("UDP." if self._udp_sender else "TCP."))
+                self._client_address = client_address[0]
 
+                if self._pending_config is not None:
+                    self._apply_pending_config()
                 if not self._initialize_generator_instance():
                     self._log("Не удалось инициализировать экземпляр генератора. Закрытие соединения.", "ERROR")
-                    if self.client_connection: self.client_connection.close()
-                    self.client_connection = None
+                    self._cleanup_active_session()
+                    self._error = "Источник изображения не запустился, подробности в журнале"
+                    self.global_server_stop_event.wait(2.0) # Плата подключается снова сразу, не засоряем журнал
                     continue
+                self._error = None
 
                 self._generator_thread = threading.Thread(target=self._generator_loop, daemon=True, name=f"{self.name}_Gen")
                 self._consumer_thread = threading.Thread(target=self._consumer_loop, daemon=True, name=f"{self.name}_Con")
@@ -615,9 +694,9 @@ class StreamPipeline:
                     self._consumer_thread.join(timeout=0.2) 
 
                 if self.global_server_stop_event.is_set():
-                    self._log("Получен глобальный сигнал остановки сервера во время активной сессии клиента.")
+                    self._log("Получен глобальный сигнал остановки сервера во время активной сессии клиента.", "DEBUG")
                 elif not self._consumer_thread.is_alive(): 
-                    self._log("Поток потребителя завершил работу.")
+                    self._log("Поток потребителя завершил работу.", "DEBUG")
                 
                 self._cleanup_active_session()
 
@@ -625,7 +704,7 @@ class StreamPipeline:
                 continue 
             except OSError as e:
                 if self.global_server_stop_event.is_set(): # Ошибка из-за закрытия сокета при остановке
-                    self._log(f"Ошибка сокета '{e}' при accept, вероятно, из-за остановки сервера.")
+                    self._log(f"Ошибка сокета '{e}' при accept, вероятно, из-за остановки сервера.", "DEBUG")
                     break 
                 else: # Другая ошибка сокета
                     self._log(f"Ошибка сокета '{e}' при accept. Пауза перед повторной попыткой...", "ERROR")
@@ -638,13 +717,13 @@ class StreamPipeline:
                      self._cleanup_active_session()
                 time.sleep(1)
 
-        self._log("Получен сигнал глобальной остановки или критическая ошибка. Завершение цикла прослушивания.")
+        self._log("Получен сигнал глобальной остановки или критическая ошибка. Завершение цикла прослушивания.", "DEBUG")
         self._cleanup_active_session() 
         
         if self.server_socket:
             try:
                 self.server_socket.close()
-                self._log("Серверный (слушающий) сокет успешно закрыт.")
+                self._log("Серверный (слушающий) сокет успешно закрыт.", "DEBUG")
             except Exception as e_sock:
                 self._log(f"Ошибка при закрытии серверного (слушающего) сокета: {e_sock}", "WARN")
         
