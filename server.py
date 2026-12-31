@@ -1,11 +1,12 @@
 # server.py
+import multiprocessing
 import threading
 import time
-import os # Для доступа к переменным окружения
 from prometheus_client import start_http_server
 
 # Импорт новых модулей
-from config_loader import get_app_config, DEFAULT_CONFIG_FILE_PATH
+from app_paths import config_path
+from config_loader import get_app_config
 from pipeline import StreamPipeline # Импортируем класс StreamPipeline
 from metrics import ALL_METRICS     # Импортируем словарь с объектами метрик
 
@@ -34,7 +35,7 @@ def main():
 
     try:
         # Путь к файлу конфигурации можно задать через переменную окружения
-        config_file_path = os.environ.get('APP_CONFIG_FILE', DEFAULT_CONFIG_FILE_PATH)
+        config_file_path = config_path()
         print(f"[*] Загрузка конфигурации из файла: {config_file_path}")
         global_settings, pipeline_configurations = get_app_config(config_file_path)
     except FileNotFoundError:
@@ -154,4 +155,5 @@ def main():
         print("[*] Сервер полностью остановлен.")
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()  # иначе в exe дочерний процесс py-cpuinfo запустит вторую копию сервера
     main()

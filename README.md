@@ -105,6 +105,18 @@ python server.py
 
 Do not run it together with the app: they use the same ports.
 
+### Windows build
+
+```bash
+python build.py
+```
+
+This makes a version that runs without Python or an internet connection: the folder `dist/DisplayHub` and the archive `dist/DisplayHub-windows.zip`. Python 3.12 is needed for the build itself; dependencies are installed into a separate environment in `build/venv`.
+
+* `DisplayHub.exe` is the desktop app, `DisplayHubServer.exe` is the console server. Keep them together with the `_internal` folder.
+* `config.yaml` appears next to them on the first start, copied from the project's `config.yaml` as it was during the build. Put the program in a folder where it can write. Rebuilding keeps this file in `dist/DisplayHub`.
+* The programs are not signed, so Windows SmartScreen may warn about them on another PC.
+
 ### Server metrics
 
 The server exposes its own metrics on `http://<PC address>:8000/metrics`. Add this address to Prometheus and import `grafana-dashboard.json` into Grafana. The most useful ones are `esp32_consumer_calculated_fps`, `esp32_current_dynamic_threshold` and `esp32_dirty_rects_send_duration_seconds`.
@@ -165,6 +177,8 @@ prometheus_grid_layout:
 | `cpu_monitor_generator.py`, `bios_drawer.py` | CPU monitor and BIOS screen |
 | `udp_transport.py` | UDP transfer with recovery of lost packets |
 | `metrics.py` | The server's own Prometheus metrics |
+| `app_paths.py` | Where files are when run from source and from the Windows build |
+| `build.py`, `display_hub.spec` | Windows build |
 | `esp32.ino`, `tft_setup.h` | Firmware and display settings |
 
 ## Troubleshooting

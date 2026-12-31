@@ -1,12 +1,16 @@
 # app.py
 """Display Hub: приложение для управления трансляцией на дисплей ESP32."""
 import asyncio
+import multiprocessing
 import os
 import traceback
 
+import app_paths
+
+app_paths.use_bundled_flet_client()
+
 import flet as ft
 
-from config_loader import DEFAULT_CONFIG_FILE_PATH
 from event_log import EVENT_LOG
 from pipeline_manager import PipelineManager
 from ui.components import BACKGROUND, BORDER, ERROR, build_theme
@@ -14,7 +18,6 @@ from ui.display_page import DisplayPage
 from ui.log_page import LogPage
 from ui.settings_page import SettingsPage
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 REFRESH_INTERVAL = 0.25
 
 
@@ -49,7 +52,7 @@ class DisplayHub:
         page.padding = 0
         page.window.width, page.window.height = 1000, 860
         page.window.min_width, page.window.min_height = 620, 520
-        page.window.icon = os.path.join(BASE_DIR, 'assets', 'icon.ico')
+        page.window.icon = os.path.join(app_paths.ASSETS_DIR, 'icon.ico')
         page.window.prevent_close = True
         page.window.on_event = self._window_event
         page.add(ft.Row([self.rail, ft.VerticalDivider(width=1, color=BORDER), self.body], spacing=0, expand=True,
@@ -85,8 +88,9 @@ class DisplayHub:
 
 
 def main(page):
-    config_path = os.environ.get('APP_CONFIG_FILE', os.path.join(BASE_DIR, DEFAULT_CONFIG_FILE_PATH))
+    config_path = 'config.yaml'
     try:
+        config_path = app_paths.config_path()
         manager = PipelineManager(config_path)
         if not manager.configs:
             raise ValueError('в файле нет ни одного дисплея (раздел pipelines)')
@@ -106,4 +110,5 @@ def main(page):
 
 
 if __name__ == '__main__':
-    ft.run(main, assets_dir=os.path.join(BASE_DIR, 'assets'))
+    multiprocessing.freeze_support()  # иначе в exe дочерний процесс py-cpuinfo запустит вторую копию программы
+    ft.run(main, assets_dir=app_paths.ASSETS_DIR)

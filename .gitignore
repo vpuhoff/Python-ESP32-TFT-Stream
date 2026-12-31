@@ -1,3 +1,5 @@
 *.pyc
 screenshot_resized.png
 /secrets.h
+/build/
+/dist/
