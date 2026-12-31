@@ -37,21 +37,22 @@ default_pipeline_settings:
 
   # --- Настройки по умолчанию для PROMETHEUS_MONITOR ---
   prometheus_url: "http://127.0.0.1:9090/" # URL вашего Prometheus сервера
-  prometheus_font_path: "arial.ttf"        # Может использовать общий font_path или свой
+  prometheus_font_path: "bahnschrift.ttf"  # Может использовать общий font_path или свой
   prometheus_update_interval: 1.0          # Как часто PrometheusMonitorGenerator запрашивает данные
   prometheus_history_length: 120           # Длина истории для графиков в PrometheusMonitorGenerator
-  prometheus_title_font_size: 18
+  prometheus_title_font_size: 18           # Размеры шрифтов здесь наибольшие: они уменьшаются, чтобы текст поместился
   prometheus_value_font_size: 36
   prometheus_unit_font_size: 20
   # Конфигурация метрик и сетки для Prometheus монитора по умолчанию
   # Эта структура должна соответствовать ожиданиям PrometheusMonitorGenerator
+  # thresholds: [85, 95] в метрике задаёт, с каких значений число становится жёлтым и красным
   prometheus_metric_config:
-    gpu_load: { title: "GPU LOAD", query: 'avg(nvidia_smi_utilization_gpu_ratio * 100) or on() vector(0)', unit: "%", range: [0, 100], color: [0,255,0] }
-    gpu_ram: { title: "GPU RAM", query: 'avg(nvidia_smi_memory_used_bytes / nvidia_smi_memory_total_bytes * 100) or on() vector(0)', unit: "%", range: [0, 100], color: [0,200,255] }
-    gpu_temp: { title: "GPU TEMP", query: 'avg(nvidia_smi_temperature_gpu) or on() vector(0)', unit: "°C", range: [20, 100], color: [255,150,0] }
-    cpu_load: { title: "CPU LOAD", query: '(1 - avg(rate(windows_cpu_time_total{mode="idle"}[1m]))) * 100 or on() vector(0)', unit: "%", range: [0, 100], color: [255,255,0] } # Для Windows, адаптируйте для Linux/macOS
-    ram_usage: { title: "RAM USAGE", query_used: 'windows_os_visible_memory_bytes - windows_os_physical_memory_free_bytes or on() vector(0)', query_total: 'windows_os_visible_memory_bytes or on() vector(0)', unit: "GB", color: [200,100,255] } # query_total используется для определения диапазона
-    disk_usage: { title: "DISK R/W", query_write: 'sum(rate(windows_logical_disk_write_bytes_total[1m])) or on() vector(0)', query_read: 'sum(rate(windows_logical_disk_read_bytes_total[1m])) or on() vector(0)', unit: "B/s", color_write: [255,0,255], color_read: [0,255,255] }
+    gpu_load: { title: "GPU LOAD", query: 'avg(nvidia_smi_utilization_gpu_ratio * 100) or on() vector(0)', unit: "%", range: [0, 100], color: [74,222,128] }
+    gpu_ram: { title: "GPU RAM", query: 'avg(nvidia_smi_memory_used_bytes / nvidia_smi_memory_total_bytes * 100) or on() vector(0)', unit: "%", range: [0, 100], color: [56,189,248] }
+    gpu_temp: { title: "GPU TEMP", query: 'avg(nvidia_smi_temperature_gpu) or on() vector(0)', unit: "°C", range: [20, 100], color: [251,146,60] }
+    cpu_load: { title: "CPU LOAD", query: '(1 - avg(rate(windows_cpu_time_total{mode="idle"}[1m]))) * 100 or on() vector(0)', unit: "%", range: [0, 100], color: [250,204,21] } # Для Windows, адаптируйте для Linux/macOS
+    ram_usage: { title: "RAM USAGE", query_used: 'windows_os_visible_memory_bytes - windows_os_physical_memory_free_bytes or on() vector(0)', query_total: 'windows_os_visible_memory_bytes or on() vector(0)', unit: "GB", color: [192,132,252] } # query_total используется для определения диапазона
+    disk_usage: { title: "DISK R/W", query_write: 'sum(rate(windows_logical_disk_write_bytes_total[1m])) or on() vector(0)', query_read: 'sum(rate(windows_logical_disk_read_bytes_total[1m])) or on() vector(0)', unit: "B/s", color_write: [244,114,182], color_read: [45,212,191] }
   prometheus_grid_layout: # Сетка отображения метрик
     - ["gpu_load", "gpu_ram", "gpu_temp"]
     - ["cpu_load", "ram_usage", "disk_usage"]

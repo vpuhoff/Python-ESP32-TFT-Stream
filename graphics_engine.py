@@ -1,366 +1,308 @@
 # graphics_engine.py
-
+"""Отрисовка экрана метрик: сетка карточек с названием, значением и графиком."""
 import math
-from collections import deque
-from PIL import Image, ImageDraw, ImageFont
 
-# --- Helper Functions (Moved Here) ---
-def format_bytes(byte_value, precision=1):
-    """Converts bytes to a human-readable format (KB, MB, GB, TB)."""
-    if byte_value is None or not isinstance(byte_value, (int, float)) or byte_value < 0 or math.isnan(byte_value):
-        return "N/A"
-    if byte_value == 0:
-        return f"{0.0:.{precision}f} B"
-    log_val = math.log(max(byte_value, 1), 1024)
-    units = ['B', 'KB', 'MB', 'GB', 'TB']
-    unit_index = min(int(log_val), len(units) - 1)
-    scaled_value = byte_value / (1024 ** unit_index)
-    return f"{scaled_value:.{precision}f} {units[unit_index]}"
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
-def format_bytes_per_second(bps_value, precision=1):
-    """Formats bytes per second into a human-readable format (KB/s, MB/s, etc.)."""
-    if bps_value is None or not isinstance(bps_value, (int, float)) or math.isnan(bps_value):
-         return "N/A"
-    if bps_value == 0:
-         base_str = format_bytes(bps_value, precision)
-         return f"{base_str}/s"
-    formatted_bytes = format_bytes(bps_value, precision)
-    if formatted_bytes == "N/A": return "N/A"
-    parts = formatted_bytes.split(' ')
-    if len(parts) == 2: return f"{parts[0]}{parts[1]}/s"
-    else: return f"{formatted_bytes}/s"
+SUPERSAMPLING = 4  # во сколько раз крупнее рисуются линии и углы, чтобы они были гладкими
+FALLBACK_FONTS = ('segoeui.ttf', 'arial.ttf', 'DejaVuSans.ttf')
+NO_DATA = '—'
+
+# С каких значений число становится жёлтым и красным; можно задать в метрике ключом thresholds
+DEFAULT_THRESHOLDS = {'%': (85, 95), '°C': (75, 85)}
+RAM_THRESHOLDS = (90, 95)  # процент занятой памяти
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def format_number(value):
+    """Число не длиннее трёх-четырёх знаков."""
+    return f'{value:.1f}' if abs(value) < 9.95 and value != int(value) else f'{value:.0f}'
+
+
+def split_bytes(value):
+    """Байты как число и единица: (54.2, 'GB')."""
+    units = ('B', 'KB', 'MB', 'GB', 'TB')
+    index = 0
+    while value >= 999.5 and index < len(units) - 1:
+        value /= 1024
+        index += 1
+    return value, units[index]
+
+
+def mix(color, other, amount):
+    """Смесь двух цветов: 0 даёт color, 1 даёт other."""
+    return tuple(round(a + (b - a) * amount) for a, b in zip(color[:3], other[:3]))
+
 
 class MonitorGraphicsEngine:
-    """
-    Handles the drawing of monitor frames using Pillow.
-    Takes configuration and data, and renders it onto an image.
-    """
+    """Рисует кадр по собранным значениям метрик. Размеры подбираются под ячейку."""
+
     def __init__(self, resolution, font_path, colors, grid_layout, metric_config,
                  title_font_size, value_font_size, unit_font_size, history_length):
-        print("Initializing MonitorGraphicsEngine...")
+        if not grid_layout or not all(grid_layout):
+            raise ValueError("Grid layout must have rows and columns.")
         self.resolution = resolution
         self._font_path = font_path
         self._colors = colors
         self._grid_layout = grid_layout
         self._metric_config = metric_config
-        self._history_length = history_length # Needed for default deque on error
+        self._history_length = history_length
+        # Заданные в настройках размеры служат верхним пределом
+        self._max_title_size = title_font_size
+        self._max_value_size = value_font_size
+        self._max_unit_size = unit_font_size
+        self._fonts = {}
 
-        if not self._grid_layout:
-             raise ValueError("Grid layout cannot be empty.")
-        self._grid_rows = len(self._grid_layout)
-        self._grid_cols = len(self._grid_layout[0]) if self._grid_rows > 0 else 0
-        if self._grid_rows == 0 or self._grid_cols == 0:
-             raise ValueError("Grid layout must have rows and columns.")
+    # --- Шрифты ---
 
-        self._font_title = self._load_font(title_font_size)
-        self._font_value = self._load_font(value_font_size)
-        self._font_unit = self._load_font(unit_font_size)
-        print("MonitorGraphicsEngine initialized.")
+    def _font(self, size, bold=False):
+        key = (size, bold)
+        if key not in self._fonts:
+            self._fonts[key] = self._load_font(size, bold)
+        return self._fonts[key]
 
-    def _load_font(self, font_size):
-        """Loads the specified font or falls back to default."""
-        try:
-            # Try using RAQM layout for better complex script handling if available
-            return ImageFont.truetype(self._font_path, font_size, layout_engine=ImageFont.Layout.RAQM)
-        except ImportError:
-             # Fallback if RAQM not needed or PIL version is older
-             return ImageFont.truetype(self._font_path, font_size)
-        except IOError:
-            print(f"CRITICAL ERROR: Font file '{self._font_path}' not found.")
+    def _load_font(self, size, bold):
+        for path in (self._font_path, *FALLBACK_FONTS):
             try:
-                print("Attempting to load default PIL font as fallback.")
-                # Load default font with specific size (requires recent Pillow versions)
-                # return ImageFont.load_default(font_size) # Use this if your Pillow supports it
-                return ImageFont.load_default() # Older fallback
-            except Exception as e:
-                raise RuntimeError(f"Font '{self._font_path}' not found and default font failed: {e}")
+                font = ImageFont.truetype(path, size)
+            except OSError:
+                continue
+            try:
+                font.set_variation_by_name('SemiBold' if bold else 'Regular')
+            except (OSError, ValueError, NotImplementedError):
+                pass  # обычный шрифт без вариантов толщины
+            return font
+        return ImageFont.load_default(size=size)
 
-    def draw_sparkline_with_grid(self, draw, history_deque, x, y, width, height, color, data_range=None, current_value_for_range=None, metric_key_debug=None, disk_range_max_value=None):
-        """Draws the sparkline graph with grid lines."""
-        # --- This method remains largely the same as before ---
-        # --- Key change: Receives disk_range_max_value if needed ---
-        history = list(history_deque)
-        num_points = len(history)
-        grid_color = self._colors["grid_lines"]
-        num_h_lines = 3
-        num_v_lines = 4
-        grid_line_width = 1
+    def _fit_size(self, text, width, max_size, bold=False, min_size=8):
+        """Наибольший размер шрифта, при котором текст помещается в width."""
+        size = max(min_size, int(max_size))
+        while size > min_size and self._font(size, bold).getlength(text) > width:
+            size -= 1
+        return size
 
-        # Draw Grid
-        if height > 0 and num_h_lines > 0:
-            step_y = height / (num_h_lines + 1)
-            for i in range(1, num_h_lines + 1):
-                line_y = round(y + i * step_y)
-                draw.line([(x, line_y), (x + width, line_y)], fill=grid_color, width=grid_line_width)
-        if width > 0 and num_v_lines > 0:
-            step_x = width / (num_v_lines + 1)
-            for i in range(1, num_v_lines + 1):
-                line_x = round(x + i * step_x)
-                draw.line([(line_x, y), (line_x, y + height)], fill=grid_color, width=grid_line_width)
+    # --- Кадр ---
 
-        if num_points < 2: return # Need at least two points to draw a line
-
-        # Determine Y-axis Range
-        min_val, max_val = 0.0, 100.0 # Default range
-        range_source = "default (0-100)"
-
-        if isinstance(data_range, (tuple, list)) and len(data_range) == 2 and all(v is not None for v in data_range):
-            min_val, max_val = data_range
-            range_source = f"config {data_range}"
-        elif metric_key_debug == 'ram_usage' and current_value_for_range is not None and current_value_for_range > 0:
-             # Dynamic RAM range (0 to total RAM)
-             min_val = 0.0
-             max_val = current_value_for_range
-             range_source = f"dynamic RAM (0-{max_val:.2f})"
-        elif metric_key_debug == 'disk_usage' and disk_range_max_value is not None:
-             # Dynamic Disk range (0 to calculated max)
-             min_val = 0.0
-             # Ensure max_val is at least a small number to avoid division by zero
-             max_val = max(disk_range_max_value, 1.0) # Use passed value
-             range_source = f"dynamic Disk (0-{max_val/1024/1024:.2f} MB/s)"
-        elif metric_key_debug == 'gpu_temp' and data_range is None: # Explicit default for temp if no range given
-             min_val, max_val = 20.0, 100.0
-             range_source = "default temp (20-100)"
-        # Add other specific defaults if needed
-
-        if max_val <= min_val: max_val = min_val + 1.0 # Avoid division by zero or negative span
-
-        value_span = max_val - min_val
-        if value_span <= 0: value_span = 1.0 # Prevent division by zero
-
-        # Debug print for range
-        # if metric_key_debug: print(f"DEBUG [{metric_key_debug}]: Range={min_val:.2f}-{max_val:.2f}, Span={value_span:.2f}, Source='{range_source}', Points={num_points}")
-
-        # Prepare points
-        points_to_draw = []
-        for i, value in enumerate(history):
-            draw_value = min_val # Default to min if value is invalid
-            if value is not None and isinstance(value, (int, float)) and not math.isnan(value):
-                # Clamp value within the determined range for drawing
-                draw_value = max(min_val, min(value, max_val))
-                # draw_value = value # Alternative: Don't clamp, let it go off-graph
-
-            point_x = x + (i / max(1, num_points - 1)) * width
-            normalized_y = (draw_value - min_val) / value_span
-            point_y = y + height - (normalized_y * height) # Y=0 is top
-
-            points_to_draw.append((round(point_x), round(point_y)))
-
-            # Debug print for points
-            # if metric_key_debug and i % (num_points // 5 + 1) == 0: print(f"   Point {i}: raw={value}, draw={draw_value:.2f}, normY={normalized_y:.2f}, X={point_x:.1f}, Y={point_y:.1f}")
-
-        # Draw line
-        if len(points_to_draw) > 1:
-            # Debug print before drawing
-            # print(f"DEBUG [{metric_key_debug}]: Drawing line with {len(points_to_draw)} points. First: {points_to_draw[0]}, Last: {points_to_draw[-1]}")
-            draw.line(points_to_draw, fill=color, width=2)
-        # else: print(f"DEBUG [{metric_key_debug}]: Not drawing line, points count = {len(points_to_draw)}")
-
-
-    def draw_frame(self, target_image, current_metric_data):
-        """Draws a complete frame onto the target_image using the provided data."""
-        if target_image.size != self.resolution:
-             print(f"Warning: Target image size {target_image.size} differs from configured resolution {self.resolution}.")
-             # Consider resizing target_image or adjusting drawing logic if needed
-             # For now, proceed with the target image size, drawing might be clipped/misaligned
-
-        draw = ImageDraw.Draw(target_image)
-        # Use target_image size for calculations to be safe
+    def draw_frame(self, target_image, data):
         width, height = target_image.size
+        target_image.paste(self._colors['background'], (0, 0, width, height))
+        rows, columns = len(self._grid_layout), max(len(row) for row in self._grid_layout)
+        gap = max(3, round(min(width, height) * 0.02))
+        cell_height = (height - gap * (rows + 1)) / rows
 
-        # Clear background
-        draw.rectangle([0, 0, width, height], fill=self._colors["background"])
+        # Названия одного размера во всех карточках
+        cell_width = (width - gap * (columns + 1)) / columns
+        padding = self._padding(cell_width, cell_height)
+        titles = [self._metric_config[key]['title'] for row in self._grid_layout for key in row
+                  if key in self._metric_config]
+        title_limit = min(self._max_title_size, cell_height * 0.13)
+        title_size = min((self._fit_size(title, cell_width - 2 * padding, title_limit) for title in titles),
+                         default=10)
 
-        # --- Drawing logic remains very similar to the original draw_frame ---
-        # --- Key difference: Uses 'current_metric_data' passed as argument ---
-        # --- instead of 'self.metric_data'                         ---
-
-        padding = 5
-        # Ensure division by zero is avoided if grid_cols/rows are somehow 0
-        cell_outer_width = width // max(1, self._grid_cols)
-        cell_outer_height = height // max(1, self._grid_rows)
-
-        # Get the dynamic disk range max value from the passed data
-        disk_dynamic_max = current_metric_data.get('disk_range_max')
-
-        for r in range(self._grid_rows):
-            for c in range(self._grid_cols):
-                # Defensive check for layout index
-                if r >= len(self._grid_layout) or c >= len(self._grid_layout[r]):
-                    print(f"Warning: Grid layout index out of bounds at ({r}, {c})")
+        for row_index, row in enumerate(self._grid_layout):
+            cell_width = (width - gap * (len(row) + 1)) / len(row)
+            for column, key in enumerate(row):
+                if key not in self._metric_config:
                     continue
+                left = round(gap + column * (cell_width + gap))
+                top = round(gap + row_index * (cell_height + gap))
+                right = round(gap + column * (cell_width + gap) + cell_width)
+                bottom = round(gap + row_index * (cell_height + gap) + cell_height)
+                card = self._draw_card(key, (right - left, bottom - top), title_size, data)
+                target_image.paste(card, (left, top), self._rounded_mask(card.size, gap * 2))
+        return target_image
 
-                metric_key = self._grid_layout[r][c]
+    @staticmethod
+    def _padding(width, height):
+        return max(4, round(min(width, height) * 0.08))
 
-                # Defensive check for metric config
-                if metric_key not in self._metric_config:
-                    print(f"Warning: Metric key '{metric_key}' not found in metric_config.")
-                    continue
-                config = self._metric_config[metric_key]
+    @staticmethod
+    def _rounded_mask(size, radius):
+        scale = SUPERSAMPLING
+        mask = Image.new('L', (size[0] * scale, size[1] * scale), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, mask.width - 1, mask.height - 1), radius * scale, fill=255)
+        return mask.resize(size, Image.Resampling.LANCZOS)
 
-                # Cell boundaries
-                cell_outer_x0 = c * cell_outer_width
-                cell_outer_y0 = r * cell_outer_height
-                # Clamp to image boundaries to prevent drawing errors if grid doesn't fit perfectly
-                cell_outer_x1 = min(width, cell_outer_x0 + cell_outer_width)
-                cell_outer_y1 = min(height, cell_outer_y0 + cell_outer_height)
+    def _draw_card(self, key, size, title_size, data):
+        config = self._metric_config[key]
+        width, height = size
+        padding = self._padding(width, height)
+        surface = self._colors.get('card', mix(self._colors['background'], (255, 255, 255), 0.07))
+        card = Image.new('RGB', size, surface)
 
-                # Draw cell border
-                draw.rectangle([cell_outer_x0, cell_outer_y0, cell_outer_x1, cell_outer_y1],
-                               outline=self._colors["cell_border"], width=2)
+        # Графики под текстом: он всегда остаётся читаемым
+        graph_top = round(height * 0.62)
+        for history, color, value_range in self._graphs(key, config, data):
+            self._draw_graph(card, history, color, value_range, (0, graph_top, width, height))
 
-                # Content area within cell
-                content_x = cell_outer_x0 + padding
-                content_y = cell_outer_y0 + padding
-                content_width = max(0, (cell_outer_x1 - cell_outer_x0) - 2 * padding)
-                content_height = max(0, (cell_outer_y1 - cell_outer_y0) - 2 * padding)
+        draw = ImageDraw.Draw(card)
+        draw.text((padding, padding + round(title_size * 0.72)), config['title'], font=self._font(title_size),
+                  fill=self._colors['foreground'], anchor='ls')
+        text_top = padding + title_size + round(height * 0.05)
+        text_box = (padding, text_top, width - padding, graph_top)
 
-                if content_width <= 0 or content_height <= 0:
-                    continue # Skip drawing content if cell is too small
+        if key == 'disk_usage':
+            self._draw_speeds(draw, config, data, text_box)
+        else:
+            value, unit, color = self._value(key, config, data)
+            self._draw_value(draw, value, unit, color, text_box)
+        return card
 
-                # --- Text and Graph Rendering (mostly same as before) ---
-                title = config["title"]
-                unit = config.get("unit", "")
-                data_range_from_config = config.get("range")
+    # --- Значения ---
 
-                # Title
-                title_y = content_y + 5
-                draw.text((content_x + 5, title_y), title, fill=self._colors["foreground"], font=self._font_title)
+    def _value(self, key, config, data):
+        """Текст значения, единица и цвет значения."""
+        normal = self._colors['value_color']
+        if key == 'ram_usage':
+            used, total = self._current(data, 'ram_used'), self._current(data, 'ram_total')
+            if used is None or not total:
+                return NO_DATA, '', self._colors['error']
+            total_number, unit = split_bytes(total)
+            used_number = used * total_number / total  # в тех же единицах, что и общий объём
+            color = self._level_color(used / total * 100, config.get('thresholds', RAM_THRESHOLDS))
+            return format_number(used_number), f'/{format_number(total_number)} {unit}', color or normal
 
-                # Value Area Start
-                value_area_y_start = title_y + self._font_title.size + 10 # Use font size directly
+        value = self._current(data, key)
+        if value is None:
+            return NO_DATA, '', self._colors['error']
+        unit = config.get('unit', '').strip()
+        color = self._level_color(value, config.get('thresholds', DEFAULT_THRESHOLDS.get(unit)))
+        return format_number(value) if unit not in DEFAULT_THRESHOLDS else f'{value:.0f}', unit, color or normal
 
-                # Prepare variables
-                value_text = "N/A"
-                unit_text = ""
-                unit_color = self._colors["value_color"]
-                graph_colors = []
-                graph_histories = []
-                current_total_for_range = None # Specifically for RAM total
+    def _level_color(self, value, thresholds):
+        if not thresholds:
+            return None
+        warning, critical = thresholds
+        if value >= critical:
+            return self._colors.get('critical', (255, 95, 86))
+        if value >= warning:
+            return self._colors.get('warning', (255, 189, 46))
+        return None
 
-                # --- Get data from current_metric_data ---
-                if metric_key == "disk_usage":
-                    # Disk: Read/Write
-                    read_data = current_metric_data.get('disk_read', {})
-                    write_data = current_metric_data.get('disk_write', {})
-                    current_read = read_data.get('current')
-                    current_write = write_data.get('current')
+    @staticmethod
+    def _current(data, key):
+        value = data.get(key, {}).get('current')
+        return value if is_number(value) else None
 
-                    # Format values (use helper functions)
-                    val_read_str = format_bytes_per_second(current_read, 0).replace('/s','')
-                    val_write_str = format_bytes_per_second(current_write, 0).replace('/s','')
-                    value_text = f"{val_read_str} R\n{val_write_str} W"
-                    unit_text = "B/s" # Base unit text
+    def _draw_value(self, draw, value, unit, color, box):
+        left, top, right, bottom = box
+        limit = min(self._max_value_size, (bottom - top) * 0.92)
+        size = int(limit)
+        while True:
+            unit_font = self._font(max(9, min(int(self._max_unit_size), round(size * 0.45))))
+            font = self._font(size, bold=True)
+            unit_gap = max(2, size // 10) if unit else 0
+            if size <= 9 or font.getlength(value) + unit_gap + unit_font.getlength(unit) <= right - left:
+                break
+            size -= 1
+        # Высота цифр примерно 0.7 от размера шрифта: ставим их по центру области
+        baseline = round((top + bottom) / 2 + size * 0.35)
+        draw.text((left, baseline), value, font=font, fill=color, anchor='ls')
+        draw.text((left + font.getlength(value) + unit_gap, baseline), unit, font=unit_font,
+                  fill=self._colors['foreground'], anchor='ls')
 
-                    # Graph data
-                    graph_colors = [config.get("color_read", self._colors["graph_line"]),
-                                    config.get("color_write", self._colors["graph_line"])]
-                    graph_histories = [read_data.get('history', deque([0.0]*self._history_length, maxlen=self._history_length)),
-                                       write_data.get('history', deque([0.0]*self._history_length, maxlen=self._history_length))]
+    def _draw_speeds(self, draw, config, data, box):
+        """Две строки: чтение и запись."""
+        left, top, right, bottom = box
+        rows = (('R', 'disk_read', self._color(config, 'color_read')),
+                ('W', 'disk_write', self._color(config, 'color_write')))
+        row_height = (bottom - top) / len(rows)
+        size = int(min(self._max_value_size, row_height * 0.85))
+        # Самая широкая возможная строка: размер не должен прыгать вместе со значениями
+        while size > 7 and self._speed_width(size, '888', 'MB/s') > right - left:
+            size -= 1
+        for index, (label, key, color) in enumerate(rows):
+            baseline = round(top + row_height * (index + 0.5) + size * 0.35)
+            label_font, font, unit_font = self._speed_fonts(size)
+            draw.text((left, baseline), label, font=label_font, fill=color, anchor='ls')
+            x = left + label_font.getlength('W') + size * 0.35
+            value = self._current(data, key)
+            if value is None:
+                draw.text((x, baseline), NO_DATA, font=font, fill=self._colors['error'], anchor='ls')
+                continue
+            number, unit = split_bytes(value)
+            text = format_number(number)
+            draw.text((x, baseline), text, font=font, fill=self._colors['value_color'], anchor='ls')
+            draw.text((x + font.getlength(text) + size * 0.15, baseline), f'{unit}/s', font=unit_font,
+                      fill=self._colors['foreground'], anchor='ls')
 
-                elif metric_key == "ram_usage":
-                    # RAM: Used/Total
-                    used_data = current_metric_data.get('ram_used', {})
-                    total_data = current_metric_data.get('ram_total', {}) # Total is stored differently
-                    current_used = used_data.get('current')
-                    # Total RAM is usually static, get the single value from its 'history' deque
-                    # Provide a default list [0.0] if key/history is missing
-                    total_history = total_data.get('history', deque([0.0], maxlen=1))
-                    current_total_val = total_history[0] if total_history else 0.0
+    def _speed_fonts(self, size):
+        small = max(7, round(size * 0.6))
+        return self._font(max(7, round(size * 0.75)), bold=True), self._font(size, bold=True), self._font(small)
 
-                    if current_used is not None and current_total_val is not None and \
-                       not math.isnan(current_used) and not math.isnan(current_total_val) and current_total_val > 0:
-                        # Format value (use helper function)
-                        used_gb_str = format_bytes(current_used, 1).replace(' GB', '')
-                        # total_gb_str = format_bytes(current_total_val, 1) # Could display total too
-                        value_text = f"{used_gb_str}"
-                        unit_text = "GB"
-                        current_total_for_range = current_total_val # Pass total for dynamic range
-                        graph_colors = [config.get("color", self._colors["graph_line"])]
-                        graph_histories = [used_data.get('history', deque([0.0]*self._history_length, maxlen=self._history_length))]
-                    else:
-                        value_text = "N/A"
-                        unit_color = self._colors["error"]
-                        graph_colors = [config.get("color", self._colors["graph_line"])]
-                        # Provide default history on error to prevent crash in sparkline
-                        graph_histories = [deque([0.0] * self._history_length, maxlen=self._history_length)]
+    def _speed_width(self, size, value, unit):
+        label_font, font, unit_font = self._speed_fonts(size)
+        return (label_font.getlength('W') + size * 0.5 + font.getlength(value) + unit_font.getlength(unit))
 
-                else:
-                    # Single value metrics (GPU Load, GPU RAM %, GPU Temp, CPU Load)
-                    metric_data = current_metric_data.get(metric_key, {})
-                    current_val = metric_data.get('current')
+    # --- Графики ---
 
-                    if current_val is not None and not (isinstance(current_val, float) and math.isnan(current_val)):
-                        # Format based on unit
-                        if unit == "%": value_text = f"{current_val:.0f}"
-                        elif unit == "°C": value_text = f"{current_val:.0f}"
-                        else: value_text = f"{current_val:.1f}" # Default formatting
-                        unit_text = unit
-                    else:
-                        value_text = "N/A"
-                        unit_color = self._colors["error"]
+    def _color(self, config, name):
+        return tuple(config.get(name, self._colors['graph_line']))[:3]
 
-                    graph_colors = [config.get("color", self._colors["graph_line"])]
-                    # Provide default history on error
-                    graph_histories = [metric_data.get('history', deque([0.0]*self._history_length, maxlen=self._history_length))]
+    def _graphs(self, key, config, data):
+        """Список (история, цвет, диапазон) для карточки."""
+        def history(name):
+            return list(data.get(name, {}).get('history', ()))
 
+        if key == 'disk_usage':
+            speeds = (('disk_read', 'color_read'), ('disk_write', 'color_write'))
+            peak = max((value for name, _ in speeds for value in history(name) if is_number(value)), default=0)
+            value_range = (0, max(peak * 1.15, 1024 * 1024))
+            return [(history(name), self._color(config, color), value_range) for name, color in speeds]
+        if key == 'ram_usage':
+            return [(history('ram_used'), self._color(config, 'color'),
+                     (0, self._current(data, 'ram_total') or 1))]
 
-                # Draw Value Text
-                # Use textbbox for potentially better sizing with multi-line text (like Disk R/W)
-                value_bbox = draw.textbbox((content_x + 10, value_area_y_start), value_text, font=self._font_value, anchor="la", align="left", spacing=0)
-                value_width = value_bbox[2] - value_bbox[0]
-                value_height = value_bbox[3] - value_bbox[1]
-                value_x = content_x + 10
-                value_y = value_area_y_start
+        values = history(key)
+        value_range = config.get('range')
+        if not value_range:
+            peak = max((value for value in values if is_number(value)), default=0)
+            value_range = (0, max(peak * 1.15, 1))
+        return [(values, self._color(config, 'color'), value_range)]
 
-                draw.text((value_x, value_y), value_text, fill=unit_color, font=self._font_value, anchor="la", align="left") # Use 'la' anchor (left, baseline of first line)
+    def _draw_graph(self, image, history, color, value_range, box):
+        """Линия с полупрозрачной заливкой; пропуски в данных остаются пропусками."""
+        left, top, right, bottom = box
+        width, height = right - left, bottom - top
+        low, high = value_range
+        span = (high - low) or 1
+        scale = SUPERSAMPLING
+        line_width = 1.6 * scale
+        margin = line_width / 2 + 1
 
-                # Draw Unit Text (if present)
-                if unit_text:
-                    # Position unit relative to the bounding box of the value text
-                    unit_bbox = draw.textbbox((0, 0), unit_text, font=self._font_unit, anchor="ls") # Left, top
-                    unit_width = unit_bbox[2] - unit_bbox[0]
-                    # unit_height = unit_bbox[3] - unit_bbox[1] # Not usually needed for positioning
+        # Свежее значение всегда справа, даже если история ещё не набралась
+        offset = self._history_length - len(history)
+        segments, segment = [], []
+        for index, value in enumerate(history):
+            if not is_number(value):
+                if segment:
+                    segments.append(segment)
+                segment = []
+                continue
+            level = min(1.0, max(0.0, (value - low) / span))
+            x = (offset + index) / max(1, self._history_length - 1) * width * scale
+            segment.append((x, height * scale - margin - level * (height * scale - 2 * margin)))
+        if segment:
+            segments.append(segment)
+        if not segments:
+            return
 
-                    unit_x = value_x + value_width + 5  # Position after value text
-                    unit_y = value_y + value_height      # Align baseline with bottom of value text bbox
+        size = (width * scale, height * scale)
+        fill, line = Image.new('L', size, 0), Image.new('L', size, 0)
+        fill_draw, line_draw = ImageDraw.Draw(fill), ImageDraw.Draw(line)
+        for points in segments:
+            if len(points) == 1:
+                x, y = points[0]
+                points = [(x - scale, y), (x, y)]
+            fill_draw.polygon([(points[0][0], size[1]), *points, (points[-1][0], size[1])], fill=255)
+            line_draw.line(points, fill=255, width=round(line_width), joint='curve')
 
-                    # Prevent unit from going off the right edge
-                    if unit_x + unit_width > content_x + content_width - 5:
-                        unit_x = content_x + content_width - unit_width - 5 # Adjust to fit
-
-                    # Draw unit text using 'ls' anchor (left, baseline)
-                    draw.text((unit_x, unit_y), unit_text, fill=unit_color, font=self._font_unit, anchor="ls")
-
-
-                # Graph Area Calculation
-                graph_area_y_start = value_y + value_height + 15 # Space below value text
-                graph_height = max(10, (content_y + content_height) - graph_area_y_start - 5) # Remaining height
-                graph_y = graph_area_y_start
-                graph_width = content_width # Use full content width
-
-                # Draw Sparkline(s)
-                # Ensure histories are valid deques before iterating
-                valid_histories = [h for h in graph_histories if isinstance(h, deque)]
-
-                if not graph_colors:
-                     print(f"ERROR: graph_colors list is empty for metric {metric_key}")
-                     continue # Skip drawing graph if no colors defined
-
-                for i, history in enumerate(valid_histories):
-                    if i >= len(graph_colors):
-                        print(f"Warning: More histories than colors for metric {metric_key}. Reusing colors.")
-                    color = graph_colors[i % len(graph_colors)] # Cycle through colors if needed
-
-                    # Pass dynamic ranges if applicable
-                    self.draw_sparkline_with_grid(
-                        draw, history,
-                        content_x, graph_y, graph_width, graph_height,
-                        color,
-                        data_range=data_range_from_config,
-                        current_value_for_range=current_total_for_range if metric_key == 'ram_usage' else None,
-                        metric_key_debug=metric_key, # Pass key for debug messages inside sparkline
-                        disk_range_max_value=disk_dynamic_max if metric_key == 'disk_usage' else None
-                    )
-
-        return target_image # Return the modified image
+        # Заливка плавно гаснет книзу
+        fade = Image.linear_gradient('L').transpose(Image.Transpose.FLIP_TOP_BOTTOM).resize((width, height))
+        fade = fade.point(lambda level: 26 + level * 84 // 255)
+        fill = ImageChops.multiply(fill.resize((width, height), Image.Resampling.BOX), fade)
+        image.paste(color, (left, top), fill)
+        image.paste(color, (left, top), line.resize((width, height), Image.Resampling.BOX))

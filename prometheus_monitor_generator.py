@@ -4,6 +4,7 @@ import time
 import threading
 import math
 from collections import deque
+from datetime import datetime, timedelta
 from PIL import Image # Для создания начального холста
 # Импорт нового графического движка
 from graphics_engine import MonitorGraphicsEngine # Убедитесь, что graphics_engine.py доступен
@@ -16,25 +17,20 @@ DEFAULT_PROMETHEUS_URL = "http://127.0.0.1:9090/"
 DEFAULT_RESOLUTION = (640, 480) # Это разрешение холста, на котором будет рисовать graphics_engine
 DEFAULT_HISTORY_LENGTH = 120    # Количество точек истории для хранения и отображения
 DEFAULT_UPDATE_INTERVAL = 1.0   # Интервал обновления данных Prometheus в секундах
-DEFAULT_FONT_PATH = "arial.ttf" # Путь к файлу шрифта по умолчанию
+DEFAULT_FONT_PATH = "bahnschrift.ttf" # Путь к файлу шрифта по умолчанию
 
 # Размеры шрифтов по умолчанию (будут переданы в graphics_engine)
 DEFAULT_TITLE_FONT_SIZE = 18
 DEFAULT_VALUE_FONT_SIZE = 36
 DEFAULT_UNIT_FONT_SIZE = 20
 
-# Цвета по умолчанию (будут переданы в graphics_engine)
-DEFAULT_MAIN_COLOR = (0, 255, 255) # Яркий циан/бирюзовый
+# Цвета по умолчанию (будут переданы в graphics_engine). Необязательные: card, warning, critical
 DEFAULT_COLORS = {
-    "background": (10, 15, 25),
-    "foreground": (200, 220, 220),
-    "value_color": DEFAULT_MAIN_COLOR,
-    "graph_line": DEFAULT_MAIN_COLOR, # Общий цвет для графиков по умолчанию
-    "grid_lines": (80, 110, 140),
-    "cell_border": (60, 80, 100),
-    "error": (255, 80, 80),
-    # Можно добавить специфичные цвета для графиков, если graphics_engine их ожидает
-    # "gpu_load_color": DEFAULT_MAIN_COLOR, # Пример
+    "background": (8, 10, 16),
+    "foreground": (150, 162, 184),   # названия и единицы измерения
+    "value_color": (240, 244, 252),
+    "graph_line": (56, 189, 248),    # для метрик без своего цвета
+    "error": (255, 95, 86),
 }
 
 # Конфигурация метрик по умолчанию
@@ -45,21 +41,21 @@ DEFAULT_METRIC_CONFIG = {
         "title": "GPU LOAD",
         "query": 'avg(nvidia_smi_utilization_gpu_ratio * 100) or on() vector(0)', # or on() vector(0) для значения по умолчанию
         "unit": "%",
-        "color": DEFAULT_COLORS["graph_line"], # Используем общий цвет или можно задать специфичный
+        "color": (74, 222, 128),
         "range": (0, 100), # Диапазон для оси Y графика
     },
     "gpu_ram": {
         "title": "GPU RAM",
         "query": 'avg(nvidia_smi_memory_used_bytes / nvidia_smi_memory_total_bytes * 100) or on() vector(0)',
         "unit": "%",
-        "color": DEFAULT_COLORS["graph_line"],
+        "color": (56, 189, 248),
         "range": (0, 100),
     },
     "gpu_temp": {
         "title": "GPU TEMP",
         "query": 'avg(nvidia_smi_temperature_gpu) or on() vector(0)',
         "unit": "°C",
-        "color": DEFAULT_COLORS["graph_line"],
+        "color": (251, 146, 60),
         "range": (20, 100),
     },
     "cpu_load": {
@@ -68,7 +64,7 @@ DEFAULT_METRIC_CONFIG = {
         # 'avg(100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[1m])) * 100)) or on() vector(0)'
         "query": '(1 - avg(rate(windows_cpu_time_total{mode="idle"}[1m]))) * 100 or on() vector(0)',
         "unit": "%",
-        "color": DEFAULT_COLORS["graph_line"],
+        "color": (250, 204, 21),
         "range": (0, 100),
     },
     "ram_usage": {
@@ -79,7 +75,7 @@ DEFAULT_METRIC_CONFIG = {
         "query_used": 'windows_os_visible_memory_bytes - windows_os_physical_memory_free_bytes or on() vector(0)',
         "query_total": 'windows_os_visible_memory_bytes or on() vector(0)', # Используется для динамического диапазона графика
         "unit": "GB", # Единица отображения значения
-        "color": DEFAULT_COLORS["graph_line"],
+        "color": (192, 132, 252),
         "range": None, # Динамический диапазон (0 до total RAM)
     },
     "disk_usage": {
@@ -90,8 +86,8 @@ DEFAULT_METRIC_CONFIG = {
         "query_write": 'sum(rate(windows_logical_disk_write_bytes_total[1m])) or on() vector(0)',
         "query_read": 'sum(rate(windows_logical_disk_read_bytes_total[1m])) or on() vector(0)',
         "unit": "B/s", # Базовая единица для форматирования отображения
-        "color_write": DEFAULT_COLORS["graph_line"], # Можно задать разные цвета
-        "color_read": (0, 180, 200), # Пример другого цвета для чтения
+        "color_write": (244, 114, 182),
+        "color_read": (45, 212, 191),
         "range": None, # Динамический диапазон на основе недавнего максимума
     },
 }
@@ -129,7 +125,7 @@ class PrometheusMonitorGenerator:
 
         # Используем переданные конфигурации или значения по умолчанию
         self._font_path = font_path
-        self._colors = colors if colors is not None else deepcopy(DEFAULT_COLORS)
+        self._colors = {**DEFAULT_COLORS, **(colors or {})}
         self._metric_config = metric_config if metric_config is not None else deepcopy(DEFAULT_METRIC_CONFIG)
         self._grid_layout = grid_layout if grid_layout is not None else deepcopy(DEFAULT_GRID_LAYOUT)
         
@@ -149,31 +145,23 @@ class PrometheusMonitorGenerator:
         except Exception as e:
             print(f"ПРЕДУПРЕЖДЕНИЕ: Не удалось подключиться или проверить Prometheus по адресу {self.prometheus_url}: {e}. Попытки будут продолжены.")
 
-        # Инициализация хранения данных метрик
-        self.metric_data = {}
-        for key in self._metric_config.keys(): # Итерируемся по ключам из self._metric_config
-             sub_metrics = []
-             if key == "disk_usage":
-                 sub_metrics = ['disk_read', 'disk_write']
-                 self.metric_data['disk_range_max'] = 10 * 1024 * 1024 # Начальный максимум для диапазона диска: 10 МБ/с
-             elif key == "ram_usage":
-                 sub_metrics = ['ram_used', 'ram_total']
-             else:
-                 sub_metrics = [key] # Для метрик с одним значением (gpu_load, cpu_load и т.д.)
-
-             for sub_key in sub_metrics:
-                 # Длина истории 1 для статичных значений (например, total RAM)
-                 hist_len = 1 if 'total' in sub_key else self.history_length
-                 default_val = 0.0 if 'total' not in sub_key else 0.0 # Или другое значение для total, если нужно
-                 self.metric_data[sub_key] = {
-                     "history": deque([default_val] * hist_len, maxlen=hist_len),
-                     "current": default_val
-                 }
-        # Если disk_usage не в _metric_config, disk_range_max не будет создан, это нормально,
-        # graphics_engine должен будет это обработать (например, не использовать динамический диапазон для диска)
-        if 'disk_usage' not in self._metric_config and 'disk_range_max' in self.metric_data:
-            del self.metric_data['disk_range_max']
-
+        # Для каждого значения: имя -> запрос. Диск и память состоят из двух значений
+        self._queries = {}
+        for key, config_item in self._metric_config.items():
+            if key == "disk_usage":
+                self._queries['disk_read'] = config_item['query_read']
+                self._queries['disk_write'] = config_item['query_write']
+            elif key == "ram_usage":
+                self._queries['ram_used'] = config_item['query_used']
+                self._queries['ram_total'] = config_item['query_total']
+            else:
+                self._queries[key] = config_item['query']
+        # None в истории означает, что данных в этот момент не было
+        self.metric_data = {name: {"history": deque(maxlen=self.history_length), "current": None}
+                            for name in self._queries}
+        self._history_loaded = False
+        self._data_changed = True
+        self._last_frame = None
 
         # --- Инициализация графического движка ---
         try:
@@ -235,6 +223,26 @@ class PrometheusMonitorGenerator:
             print(f"ПРЕДУПРЕЖДЕНИЕ: Неожиданная ошибка при извлечении запроса '{query}': {type(e).__name__} - {e}")
             return None
 
+    def _load_history(self):
+        """Заполняет графики прошлыми значениями, чтобы они не начинались с пустого места."""
+        self._history_loaded = True
+        end = datetime.now()
+        start = end - timedelta(seconds=self.update_interval * (self.history_length - 1))
+        for name, query in self._queries.items():
+            if self._stop_event.is_set():
+                return
+            try:
+                result = self.prom.custom_query_range(query=query, start_time=start, end_time=end,
+                                                      step=str(self.update_interval))
+            except Exception as e:
+                print(f"ПРЕДУПРЕЖДЕНИЕ: Не удалось получить историю для запроса '{query}': {e}")
+                return
+            if result:
+                values = [float(value) for _, value in result[0].get('values', ())]
+                with self._lock:
+                    history = self.metric_data[name]["history"]
+                    history.extend(value if math.isfinite(value) else None for value in values)
+
     def _data_collection_loop(self):
         """Фоновый цикл для периодического извлечения метрик из Prometheus."""
         print("Цикл сбора данных Prometheus запускается.")
@@ -255,68 +263,18 @@ class PrometheusMonitorGenerator:
                     print(f"ПРЕДУПРЕЖДЕНИЕ: Ошибка при попытке (пере)подключения к Prometheus: {e}")
                     self.prom = None
 
-            current_fetched_data = {}
-            if self.prom: # Запрашиваем данные только если есть соединение
-                for key, config_item in self._metric_config.items():
-                    if key == "disk_usage":
-                        current_fetched_data['disk_read'] = self._fetch_metric(config_item['query_read'])
-                        current_fetched_data['disk_write'] = self._fetch_metric(config_item['query_write'])
-                    elif key == "ram_usage":
-                        current_fetched_data['ram_used'] = self._fetch_metric(config_item['query_used'])
-                        current_fetched_data['ram_total'] = self._fetch_metric(config_item['query_total'])
-                    else: # Для метрик с одним запросом
-                        current_fetched_data[key] = self._fetch_metric(config_item['query'])
-            else: # Если соединения нет, заполняем None
-                for key in self._metric_config.keys():
-                    if key == "disk_usage":
-                        current_fetched_data['disk_read'] = None; current_fetched_data['disk_write'] = None
-                    elif key == "ram_usage":
-                        current_fetched_data['ram_used'] = None; current_fetched_data['ram_total'] = None
-                    else: current_fetched_data[key] = None
-            
-            # Обновляем общую структуру self.metric_data под блокировкой
+            if self.prom and not self._history_loaded:
+                self._load_history()
+
+            values = {name: self._fetch_metric(query) if self.prom else None
+                      for name, query in self._queries.items()}
             with self._lock:
-                for data_key, value in current_fetched_data.items():
-                    if data_key not in self.metric_data: 
-                        # Это может произойти, если _metric_config изменился, а self.metric_data еще не обновлен
-                        # print(f"ПРЕДУПРЕЖДЕНИЕ: Ключ '{data_key}' из запроса отсутствует в self.metric_data. Пропускается.")
-                        continue
-
-                    # 'current' хранит фактическое значение (может быть None или NaN)
-                    self.metric_data[data_key]["current"] = value 
-                    
-                    # Для истории используем 0.0, если значение None или NaN
-                    value_for_history = 0.0
-                    if value is not None and not (isinstance(value, float) and math.isnan(value)):
-                        value_for_history = value
-                    
-                    if 'total' not in data_key: # Для временных рядов
-                        self.metric_data[data_key]["history"].append(value_for_history)
-                    else: # Для статических "total" значений (например, общий объем RAM)
-                        self.metric_data[data_key]["history"].clear()
-                        self.metric_data[data_key]["history"].append(value_for_history)
-
-                # Обновление динамического максимума для диапазона диска
-                if 'disk_usage' in self._metric_config: # Только если диск вообще настроен
-                    disk_read_val = self.metric_data.get('disk_read', {}).get('current')
-                    disk_write_val = self.metric_data.get('disk_write', {}).get('current')
-                    current_disk_max_range = self.metric_data.get('disk_range_max', 1.0) # Безопасное значение по умолчанию
-
-                    # Проверяем, что значения не None и не NaN
-                    valid_read = disk_read_val is not None and not math.isnan(disk_read_val)
-                    valid_write = disk_write_val is not None and not math.isnan(disk_write_val)
-
-                    if valid_read and disk_read_val > current_disk_max_range * 0.9:
-                        current_disk_max_range = disk_read_val * 1.2
-                    if valid_write and disk_write_val > current_disk_max_range * 0.9:
-                        current_disk_max_range = disk_write_val * 1.2
-                    
-                    # Можно добавить логику для медленного уменьшения current_disk_max_range, если значения долго остаются низкими
-                    # Например, если max(read_history + write_history) < current_disk_max_range * 0.5, то уменьшить.
-                    # Но для простоты пока только увеличиваем.
-                    # Минимальное значение, чтобы избежать слишком маленького диапазона
-                    self.metric_data['disk_range_max'] = max(current_disk_max_range, 1024 * 1024) # хотя бы 1MB/s
-
+                for name, value in values.items():
+                    if value is not None and not math.isfinite(value):
+                        value = None
+                    self.metric_data[name]["current"] = value
+                    self.metric_data[name]["history"].append(value)
+                self._data_changed = True
 
             # Ожидание до следующего интервала обновления
             fetch_duration = time.time() - loop_start_time
@@ -330,40 +288,19 @@ class PrometheusMonitorGenerator:
         Генерирует кадр монитора на предоставленном target_image, используя графический движок.
         target_image - это PIL.Image объект, на котором будет производиться отрисовка.
         """
-        if not hasattr(self, 'graphics') or self.graphics is None:
-             print("ОШИБКА: Графический движок не инициализирован в PrometheusMonitorGenerator.")
-             # Можно нарисовать сообщение об ошибке на target_image
-             try:
-                draw = ImageDraw.Draw(target_image)
-                draw.rectangle([0,0, *target_image.size], fill=self._colors.get('background', (0,0,0)))
-                error_font = ImageFont.load_default() # Простой шрифт
-                draw.text((10,10), "Error: Graphics Engine Failed", fill=self._colors.get('error', (255,0,0)), font=error_font)
-             except Exception: pass # Если даже это не удалось
-             return target_image
-
-        # Получаем потокобезопасную копию текущих данных
-        data_copy_for_frame = {}
         with self._lock:
-            # Глубокое копирование, если есть вложенные изменяемые структуры (особенно deques)
-            for key, value_dict in self.metric_data.items():
-                 if isinstance(value_dict, dict) and "history" in value_dict and "current" in value_dict:
-                      data_copy_for_frame[key] = {
-                          "history": value_dict["history"].copy(), # Копируем deque
-                          "current": value_dict["current"]         # Копируем текущее значение
-                          }
-                 else: # Для простых значений, как disk_range_max
-                      data_copy_for_frame[key] = value_dict 
-
-        # Вызываем метод отрисовки графического движка
-        try:
-             self.graphics.draw_frame(target_image, data_copy_for_frame)
-        except Exception as e:
-             print(f"ОШИБКА во время вызова self.graphics.draw_frame: {e}")
-             import traceback
-             traceback.print_exc()
-             # Можно также нарисовать сообщение об ошибке на изображении здесь
-
-        return target_image # Возвращаем измененное изображение
+            changed, self._data_changed = self._data_changed, False
+            if changed:
+                data = {name: {"history": list(item["history"]), "current": item["current"]}
+                        for name, item in self.metric_data.items()}
+        # Данные приходят раз в секунду, а кадры запрашиваются чаще: повторы не перерисовываем
+        if changed or self._last_frame is None or self._last_frame.size != target_image.size:
+            if changed:
+                self._last_data = data
+            self._last_frame = Image.new('RGB', target_image.size)
+            self.graphics.draw_frame(self._last_frame, self._last_data)
+        target_image.paste(self._last_frame, (0, 0))
+        return target_image
 
     def stop(self):
         """Останавливает фоновый поток сбора данных."""
