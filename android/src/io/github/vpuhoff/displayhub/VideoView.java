@@ -5,6 +5,7 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
 import android.media.MediaFormat;
+import android.os.Build;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -12,11 +13,15 @@ import android.view.SurfaceView;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Показывает поток H.264: распаковывает его видеодекодер телефона и сам выводит на экран. */
 final class VideoView extends SurfaceView implements SurfaceHolder.Callback {
     interface Listener {
+        /** Декодер запустился; description - его имя и тип для журнала. */
+        void onDecoder(String description);
+
         /** Кадр показан или пропущен; вызывается ровно один раз на каждый кадр. */
         void onShown();
 
@@ -122,6 +127,22 @@ final class VideoView extends SurfaceView implements SurfaceHolder.Callback {
             this.listener = listener;
             codec = open(surface, width, height);
             output.start();
+            listener.onDecoder(codec.getName() + ", " + kind(codec.getCodecInfo()));
+        }
+
+        private static String kind(MediaCodecInfo info) {
+            if (Build.VERSION.SDK_INT >= 29) {
+                try {
+                    // Метод появился в Android 10, а код собирается с библиотекой Android 7
+                    Object hardware = MediaCodecInfo.class.getMethod("isHardwareAccelerated").invoke(info);
+                    return Boolean.TRUE.equals(hardware) ? "аппаратный" : "программный";
+                } catch (ReflectiveOperationException e) {
+                    // Остаётся судить по имени
+                }
+            }
+            String name = info.getName().toLowerCase(Locale.ROOT);
+            return name.startsWith("omx.google.") || name.startsWith("c2.android.")
+                    ? "программный" : "вероятно, аппаратный";
         }
 
         /** Берёт первый декодер, который запустится: некоторые телефоны не принимают ускоряющие параметры. */

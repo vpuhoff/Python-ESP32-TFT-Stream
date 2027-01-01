@@ -10,6 +10,7 @@
                      codecs: ["h264"], если телефон умеет показывать видео
                   R  JSON {"width", "height"}, экран повернули
                   A  кадр показан (F или V)
+                  I  декодер видео запустился; в данных его имя и тип, строка для журнала
                   E  видео показать не удалось, нужен JPEG; в данных причина
                   P  раз в секунду, ПК отвечает таким же
   ПК -> телефон:  S  JSON {"status": ...}, одно из состояний STATUS_*
@@ -65,6 +66,10 @@ def _read_size(message):
     return width, height
 
 
+def _read_text(body):
+    return ''.join(c for c in body.decode('utf-8', 'replace') if c.isprintable())
+
+
 class PhoneConnection:
     """Одно подключение телефона. Читает сообщения поток сервера, кадры шлёт поток дисплея."""
 
@@ -80,6 +85,7 @@ class PhoneConnection:
         self._in_flight = 0
         self._last_shown = 0.0
         self.video = False       # телефон умеет показывать H.264
+        self._decoder_expected = False  # начали видео и ждём, что телефон назовёт декодер
 
     def handshake(self):
         kind, body = self._receive()
@@ -122,8 +128,12 @@ class PhoneConnection:
                     self._in_flight = max(0, self._in_flight - 1)
                     self._last_shown = time.monotonic()
                     self._shown.notify_all()
+            elif kind == b'I':
+                if self._decoder_expected:
+                    self._decoder_expected = False
+                    EVENT_LOG.add('INFO', SOURCE_NAME, f'{self.name}: декодер H.264 {_read_text(body)}')
             elif kind == b'E':
-                reason = ''.join(c for c in body.decode('utf-8', 'replace') if c.isprintable())
+                reason = _read_text(body)
                 self.drop_video(f'телефон не смог показать видео ({reason})')
             elif kind == b'R':
                 self.screen_size = _read_size(json.loads(body))
@@ -170,6 +180,7 @@ class PhoneConnection:
             self._shown.notify_all()
 
     def start_video(self, size):
+        self._decoder_expected = True
         self._send(b'C', json.dumps({'width': size[0], 'height': size[1]}).encode())
 
     def send_frame(self, data, video=False):

@@ -119,6 +119,11 @@ final class HubConnection {
         send('A', new byte[0]);
     }
 
+    /** Сообщает компьютеру, какой декодер показывает видео. */
+    void videoDecoder(String description) {
+        send('I', description.getBytes(StandardCharsets.UTF_8));
+    }
+
     /** Видео показать не получается, пусть компьютер шлёт JPEG. */
     void videoFailed(String reason) {
         String text = reason.substring(0, Math.min(reason.length(), 1000));  // ПК принимает до 4 КБ

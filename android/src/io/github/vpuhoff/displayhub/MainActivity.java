@@ -133,6 +133,11 @@ public final class MainActivity extends Activity {
                 new HubConnection.Listener() {
                     private final VideoView.Listener videoListener = new VideoView.Listener() {
                         @Override
+                        public void onDecoder(String description) {
+                            current[0].videoDecoder(description);
+                        }
+
+                        @Override
                         public void onShown() {
                             current[0].frameShown();
                         }
