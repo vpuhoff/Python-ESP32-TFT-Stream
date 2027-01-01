@@ -4,7 +4,7 @@ import os
 from PyInstaller.utils.hooks import collect_data_files
 
 flet_client = os.environ['FLET_CLIENT_DIR']
-excludes = ['tkinter', 'matplotlib', 'pandas', 'pytest', 'IPython']
+excludes = ['tkinter', 'matplotlib', 'pandas', 'pytest', 'IPython', 'cv2']
 
 app = Analysis(['app.py'], excludes=excludes, datas=[
     ('assets', 'assets'),

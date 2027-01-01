@@ -11,6 +11,7 @@ from phone_pipeline import is_phone
 from ui.components import (BORDER, ERROR, MUTED, NEUTRAL, SUCCESS, WARNING, MetricTile, StatusChip, card,
                            image_bytes, input_border, number_field, read_number, show_message)
 from ui.window_picker import WindowPicker
+from window_capture import IS_WINDOWS, is_elsewhere, pauses_when_hidden
 
 SOURCES = {
     'WINDOW_CAPTURE': ('Окно программы', ft.Icons.WINDOW),
@@ -84,12 +85,18 @@ class DisplayPage(ft.Column):
         self._fallback = ft.Switch(
             label='Нет окна: показывать рабочий стол',
             on_change=lambda e: self._save({'window_fallback_to_desktop': self._fallback.value}))
+        self._window_hidden = False
+        self._hide_button = ft.OutlinedButton('Убрать с экрана', icon=ft.Icons.VISIBILITY_OFF_OUTLINED,
+                                              on_click=self._toggle_window, visible=False)
+        self._window_note = ft.Text(size=13, color=MUTED, visible=False)
         self._window_options = ft.Column([
             ft.Container(ft.Row([
                 ft.Icon(ft.Icons.WINDOW, color=MUTED),
                 ft.Column([self._window_title, self._window_process], spacing=2, tight=True, expand=True),
+                self._hide_button,
                 ft.FilledButton('Выбрать окно', on_click=self._open_picker),
             ], spacing=14), padding=14, border_radius=12, border=ft.Border.all(1, BORDER)),
+            self._window_note,
         ], spacing=16, tight=True)
         self._fit_options = ft.Row([self._alignment, self._fallback], spacing=20, run_spacing=12, wrap=True)
 
@@ -221,6 +228,41 @@ class DisplayPage(ft.Column):
         self.page.show_dialog(picker)
         await picker.refresh()
 
+    async def _show_window_state(self):
+        """Кнопка «Убрать с экрана»: есть ли окно и на каком оно столе."""
+        index = self.index
+
+        def read():
+            handle = self._manager.window_handle(index)
+            hidden = handle is not None and is_elsewhere(handle)
+            return handle is not None, hidden, hidden and pauses_when_hidden(handle)
+
+        try:
+            found, hidden, paused = await asyncio.to_thread(read)
+        except Exception:  # окно закрылось во время проверки
+            found = hidden = paused = False
+        if index != self.index:
+            return
+        self._window_hidden = hidden
+        self._hide_button.visible = IS_WINDOWS and found
+        self._hide_button.content = 'Вернуть на экран' if hidden else 'Убрать с экрана'
+        self._hide_button.icon = ft.Icons.VISIBILITY_OUTLINED if hidden else ft.Icons.VISIBILITY_OFF_OUTLINED
+        self._window_note.visible = hidden
+        self._window_note.color = WARNING if paused else MUTED
+        self._window_note.value = (
+            'Картинка замерла: эта программа не рисует окно на другом рабочем столе. Верните его на экран' if paused
+            else 'Окно на отдельном рабочем столе и продолжает передаваться')
+
+    async def _toggle_window(self, _):
+        self._hide_button.disabled = True
+        self._hide_button.update()
+        try:
+            await asyncio.to_thread(self._manager.set_window_hidden, not self._window_hidden, self.index)
+        except Exception as error:  # окно могло закрыться
+            show_message(self.page, f'Не получилось: {error}', error=True)
+        self._hide_button.disabled = False
+        await self.refresh()
+
     async def _choose_tab(self, _):
         try:
             await asyncio.to_thread(self._manager.open_share_page, self.index)
@@ -245,6 +287,10 @@ class DisplayPage(ft.Column):
     async def refresh(self):
         """Вызывается несколько раз в секунду, пока экран открыт."""
         index = self.index
+        if self._source.value == 'WINDOW_CAPTURE':
+            await self._show_window_state()
+            if index != self.index:
+                return
         status = self._manager.status(index)
         phone = is_phone(self._config)
         self._show_tab_state()

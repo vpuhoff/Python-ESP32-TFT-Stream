@@ -50,8 +50,8 @@ class WindowPicker(ft.AlertDialog):
         self._list.controls = [row for _, row in self._rows]
         self._filter()
         for window, row in self._rows:
-            if window.minimized:
-                continue
+            if window.minimized or window.elsewhere:
+                continue  # на экране их нет, снимать нечего
             data = await asyncio.to_thread(_thumbnail, window.handle)
             if data and self.open:
                 row.data.content = ft.Image(src=data, fit=ft.BoxFit.CONTAIN)
@@ -64,6 +64,8 @@ class WindowPicker(ft.AlertDialog):
         note = window.process or 'Неизвестная программа'
         if window.minimized:
             note += ' · свёрнуто'
+        if window.elsewhere:
+            note += ' · на другом рабочем столе'
 
         async def pick(_):
             self.page.pop_dialog()

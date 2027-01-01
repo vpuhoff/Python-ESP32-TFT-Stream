@@ -17,6 +17,8 @@ prometheus-client = "*"
 pyyaml = "*"
 pygame = "*"
 pygetwindow = "*"
+pyvda = {version = "*", sys_platform = "== 'win32'"}
+windows-capture = {version = "*", sys_platform = "== 'win32'"}
 flet = {extras = ["desktop"], version = "~=1.2.3"}
 
 [dev-packages]

@@ -8,5 +8,7 @@ py-cpuinfo==9.0.0
 prometheus-api-client==0.7.2
 prometheus-client==0.27.0
 pygetwindow==0.0.9
+pyvda==0.6.0; sys_platform == 'win32'
 pyyaml==6.0.5
 pywin32==312; sys_platform == 'win32'
+windows-capture==2.0.1; sys_platform == 'win32'

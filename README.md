@@ -11,7 +11,7 @@ Turns a small TFT display on an ESP32-C3 or an old Android phone into a wireless
 * **Desktop app (Display Hub, in Russian):** live preview of the display, connection status, image source, event log and settings. Changes apply without restarting the server.
 * **Android phones as displays**, Android 7 and newer. The phone finds the PC by itself and works alongside the board, each with its own picture.
 * **Image sources:**
-    * the window of a chosen program, picked from a list of open windows;
+    * the window of a chosen program, picked from a list of open windows, even when it is covered or moved off the screen;
     * a Chrome tab, even when it is in the background or covered by other windows;
     * a screen region or the whole desktop;
     * a dashboard of metrics from Prometheus;
@@ -140,7 +140,9 @@ To show a Chrome tab:
 
 About window capture:
 
-* A window is captured as an area of the screen, so anything covering it appears on the display too.
+* The picture comes from the window itself (Windows Graphics Capture), so other windows may cover it. If this kind of capture does not start, the area of the screen is captured instead, together with anything covering it.
+* **Убрать с экрана** (move off the screen) sends the window to a separate virtual desktop called Display Hub. The window keeps running and streaming, but leaves your screen. **Вернуть на экран** brings it back. You can also find it with Win+Tab, for example if Display Hub is closed.
+* Chrome and programs built on it stop drawing on another desktop, so their picture freezes there. For a website use the Chrome tab source.
 * A minimized window cannot be captured. The desktop is shown instead, which can be turned off in the app.
 * After a restart the window is found by its saved title and program.
 
@@ -229,7 +231,8 @@ Phones find the PC with a broadcast to UDP port 8886 and connect to TCP port 888
 | `pipeline.py` | Capture, processing and sending for one display |
 | `pipeline_manager.py` | Starts, stops and reconfigures displays for the app |
 | `config_loader.py`, `config_store.py` | Reading `config.yaml` and changing it without losing comments |
-| `window_capture.py` | List of windows and window capture |
+| `window_capture.py`, `window_stream.py` | List of windows and window capture |
+| `virtual_desktop.py` | Moving a window to a separate virtual desktop and back |
 | `browser_capture.py`, `web/` | Chrome tab: receiving frames or H.264 and the page that sends them |
 | `local_http.py` | HTTP server for that page and the metrics |
 | `prometheus_monitor_generator.py`, `graphics_engine.py` | Metrics dashboard: data and drawing |
@@ -262,7 +265,6 @@ Phones find the PC with a broadcast to UDP port 8886 and connect to TCP port 888
 ## Ideas for Improvement
 
 * Touch control from the phone.
-* Capture of program windows covered by other windows; Chrome tabs already work this way.
 * Simple lossless compression, such as run-length encoding.
 
 ## License

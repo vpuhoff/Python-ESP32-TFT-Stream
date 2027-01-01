@@ -110,6 +110,10 @@ class StreamPipeline:
         image = self._last_sent_image
         return image.copy() if image is not None else None
 
+    def captured_window(self):
+        """Окно, которое сейчас захватывается, или None."""
+        return getattr(self._generator_instance, 'handle', None)
+
     def reconfigure(self, config):
         """
         Применяет новые настройки (кроме порта) без перезапуска сервера:
@@ -175,7 +179,9 @@ class StreamPipeline:
                     window_process=self.config.get('window_process'),
                     fallback_to_desktop=self.config.get('window_fallback_to_desktop', True),
                     window_handle=self.config.get('window_handle'),
-                    resolution=generator_canvas_resolution
+                    resolution=generator_canvas_resolution,
+                    interval=self.config.get('generator_target_interval_sec', 0.05),
+                    log=self._log
                 )
             elif source_mode == "BROWSER_TAB":
                 self._generator_instance = TabCapture(

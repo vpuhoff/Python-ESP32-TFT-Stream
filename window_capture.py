@@ -12,8 +12,12 @@ if IS_WINDOWS:
     import ctypes
     from ctypes import wintypes
     import psutil
+    import win32con
     import win32gui
     import win32process
+
+    import virtual_desktop
+    from window_stream import WindowStream
 else:
     import pygetwindow as gw
 
@@ -28,6 +32,7 @@ class WindowInfo:
     title: str
     process: str      # имя исполняемого файла; пусто, если неизвестно
     minimized: bool
+    elsewhere: bool = False  # на другом рабочем столе
 
 
 def _is_cloaked(handle):
@@ -36,6 +41,28 @@ def _is_cloaked(handle):
     ctypes.windll.dwmapi.DwmGetWindowAttribute(
         wintypes.HWND(handle), _DWMWA_CLOAKED, ctypes.byref(value), ctypes.sizeof(value))
     return bool(value.value)
+
+
+def is_elsewhere(handle):
+    """Окно на другом рабочем столе. Скрытые системой приложения UWP сюда не относятся."""
+    return IS_WINDOWS and _is_cloaked(handle) and virtual_desktop.is_elsewhere(handle)
+
+
+def pauses_when_hidden(handle):
+    """Chrome и программы на его основе не рисуют окно на другом рабочем столе."""
+    return IS_WINDOWS and win32gui.GetClassName(handle).startswith('Chrome_WidgetWin')
+
+
+def hide_window(handle):
+    """Убирает окно на отдельный рабочий стол; там оно продолжает работать и захватываться."""
+    virtual_desktop.hide(handle)
+    if win32gui.IsIconic(handle):  # свёрнутое окно не рисуется, разворачиваем без активации
+        win32gui.ShowWindow(handle, win32con.SW_SHOWNOACTIVATE)
+
+
+def show_window(handle):
+    """Возвращает окно на текущий рабочий стол."""
+    virtual_desktop.restore(handle)
 
 
 def _process_name(handle):
@@ -55,11 +82,14 @@ def list_windows():
         windows = []
         for handle in handles:
             title = win32gui.GetWindowText(handle)
-            if not title or not win32gui.IsWindowVisible(handle) or _is_cloaked(handle):
+            if not title or not win32gui.IsWindowVisible(handle):
                 continue
             if win32gui.GetClassName(handle) in _SYSTEM_WINDOW_CLASSES:
                 continue
-            windows.append(WindowInfo(handle, title, _process_name(handle), bool(win32gui.IsIconic(handle))))
+            elsewhere = is_elsewhere(handle)
+            if not elsewhere and _is_cloaked(handle):
+                continue
+            windows.append(WindowInfo(handle, title, _process_name(handle), bool(win32gui.IsIconic(handle)), elsewhere))
     return sorted(windows, key=lambda window: window.minimized)
 
 
@@ -150,52 +180,121 @@ def draw_message(image, message):
     draw.text((image.size[0] / 2, image.size[1] / 2), message, font=font, fill=(170, 175, 190), anchor='mm')
 
 
-class WindowScreenshotter:
+class WindowFinder:
     """
-    Рисует на кадре содержимое окна.
+    Ищет окно по заголовку (и процессу, если он задан).
 
-    Окно ищется по заголовку (и процессу, если он задан). Найденное окно запоминается,
-    поэтому смена заголовка, например при переключении вкладки, захват не прерывает.
+    Найденное окно запоминается, поэтому смена заголовка, например при переключении вкладки,
+    его не теряет.
     """
-    SEARCH_INTERVAL = 0.5  # как часто искать пропавшее окно, сек
 
-    def __init__(self, window_title=None, crop_alignment='center', window_process=None,
-                 fallback_to_desktop=True, window_handle=None, resolution=(320, 240)):
-        self.window_title = window_title
-        self.window_process = window_process
-        self.crop_alignment = crop_alignment
-        self.fallback_to_desktop = fallback_to_desktop
-        self.resolution = resolution
-        self._handle = window_handle
+    def __init__(self, title, process=None, handle=None, interval=0.5):
+        self.title = title
+        self.process = process
+        self._handle = handle
+        self._interval = interval  # как часто искать пропавшее окно, сек
         self._last_search_time = None
 
-    def _find_window(self):
+    def find(self):
         if self._handle is not None and _window_exists(self._handle):
             return self._handle
         self._handle = None
         now = time.monotonic()
-        if not self.window_title or (self._last_search_time is not None
-                                     and now - self._last_search_time < self.SEARCH_INTERVAL):
+        if not self.title or (self._last_search_time is not None
+                              and now - self._last_search_time < self._interval):
             return None
         self._last_search_time = now
-        title = self.window_title.casefold()
+        title = self.title.casefold()
         matches = [window for window in list_windows()
                    if title in window.title.casefold()
-                   and (not self.window_process or window.process.casefold() == self.window_process.casefold())]
+                   and (not self.process or window.process.casefold() == self.process.casefold())]
         if matches:
             matches.sort(key=lambda window: window.title.casefold() != title)  # точное совпадение первым
             self._handle = matches[0].handle
         return self._handle
 
+
+class WindowScreenshotter:
+    """
+    Рисует на кадре содержимое окна.
+
+    В Windows картинка приходит от самого окна (window_stream.py). Если такой захват
+    не запустился, снимается область экрана, где окно находится.
+    """
+    FIRST_FRAME_TIMEOUT = 0.5  # сколько ждать первый кадр, сек
+
+    def __init__(self, window_title=None, crop_alignment='center', window_process=None,
+                 fallback_to_desktop=True, window_handle=None, resolution=(320, 240), interval=0.05, log=None):
+        self.crop_alignment = crop_alignment
+        self.fallback_to_desktop = fallback_to_desktop
+        self.resolution = resolution
+        self.handle = None  # окно, которое сейчас захватывается
+        self._finder = WindowFinder(window_title, window_process, window_handle)
+        self._interval = interval
+        self._log = log or (lambda message, level='INFO': None)
+        self._stream = None
+        self._waited = False      # первый кадр этого захвата уже ждали
+        self._unsupported = None  # окно, которое через WGC не захватывается
+        self._fitted = None       # (номер кадра, размер), готовая картинка
+
+    def _open_stream(self, handle):
+        if self._stream and (self._stream.handle != handle or self._stream.closed):
+            self.stop()
+        if self._stream is None and IS_WINDOWS and handle != self._unsupported:
+            try:
+                self._stream = WindowStream(handle, self._interval)
+            except Exception as error:
+                self._unsupported = handle
+                self._log(f'Windows Graphics Capture не запустился, снимаю область экрана: {error}', 'WARN')
+        return self._stream
+
+    def _stream_frame(self, handle, size):
+        """Готовая картинка из потока окна или None."""
+        stream = self._open_stream(handle)
+        if stream is None:
+            return None
+        key = stream.number, size
+        if self._fitted is None or self._fitted[0] != key:
+            image = stream.image(0 if self._waited else self.FIRST_FRAME_TIMEOUT)
+            self._waited = True
+            if image is None:
+                return None
+            self._fitted = key, fit_image(image, size, self.crop_alignment)
+        return self._fitted[1]
+
+    def _window_frame(self, handle, size):
+        """Картинка окна или None, если сейчас её получить нельзя."""
+        if IS_WINDOWS and win32gui.IsIconic(handle):
+            return None
+        frame = self._stream_frame(handle, size)
+        if frame is not None:
+            return frame
+        if IS_WINDOWS and _is_cloaked(handle):
+            return None  # окна на экране нет, на его месте видно что-то другое
+        image = grab_window(handle)
+        return fit_image(image, size, self.crop_alignment) if image else None
+
     def draw_frame(self, target_image):
-        handle = self._find_window()
-        screenshot = None
-        if handle is not None:
-            screenshot = grab_window(handle)
-        if screenshot is None and self.fallback_to_desktop:
-            screenshot = grab_region()
-        if screenshot is None:
-            message = 'Окно свёрнуто' if handle is not None else 'Окно не найдено'
-            draw_message(target_image, message)
-            return
-        target_image.paste(fit_image(screenshot, target_image.size, self.crop_alignment), (0, 0))
+        handle = self.handle = self._finder.find()
+        frame = None
+        if handle is None:
+            self.stop()
+        else:
+            frame = self._window_frame(handle, target_image.size)
+        if frame is None and self.fallback_to_desktop:
+            frame = fit_image(grab_region(), target_image.size, self.crop_alignment)
+        if frame is not None:
+            target_image.paste(frame, (0, 0))
+        elif handle is None:
+            draw_message(target_image, 'Окно не найдено')
+        elif IS_WINDOWS and not win32gui.IsIconic(handle):
+            draw_message(target_image, 'Окно не отдаёт картинку')
+        else:
+            draw_message(target_image, 'Окно свёрнуто')
+
+    def stop(self):
+        if self._stream:
+            self._stream.stop()
+        self._stream = None
+        self._waited = False
+        self._fitted = None

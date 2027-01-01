@@ -18,6 +18,7 @@ from metrics import ALL_METRICS
 from phone_pipeline import PHONE_TYPE, PhonePipeline, is_phone, stream_size
 from phone_server import DEFAULT_PORT as DEFAULT_PHONE_PORT, PhoneServer
 from pipeline import StreamPipeline
+from window_capture import WindowFinder, hide_window, show_window
 
 SOURCE_NAME = 'Сервер'
 DEFAULT_EXPORTER_PORT = 8000
@@ -36,6 +37,7 @@ class PipelineManager:
         self._lock = threading.RLock()
         self._exporter = None
         self.exporter_error = None
+        self._window_finders = {}  # номер дисплея -> (настройки окна, WindowFinder)
         self._phones = None
         self.phones_error = None
         self.global_settings = {}
@@ -130,6 +132,27 @@ class PipelineManager:
                 self.start(index)
             else:
                 pipeline.reconfigure(self.configs[index])
+
+    # --- Окно на другом рабочем столе ---
+
+    def window_handle(self, index=0):
+        """Окно, выбранное для дисплея, или None, если его сейчас нет."""
+        pipeline = self._pipelines.get(index)
+        handle = pipeline.captured_window() if pipeline else None
+        if handle is not None:
+            return handle
+        config = self.configs[index]
+        key = config.get('window_title'), config.get('window_process'), config.get('window_handle')
+        if self._window_finders.get(index, (None,))[0] != key:
+            self._window_finders[index] = key, WindowFinder(*key, interval=2.0)
+        return self._window_finders[index][1].find()
+
+    def set_window_hidden(self, hidden, index=0):
+        """Убирает окно с экрана на отдельный рабочий стол или возвращает обратно."""
+        handle = self.window_handle(index)
+        if handle is None:
+            raise OSError('окно не найдено')
+        (hide_window if hidden else show_window)(handle)
 
     # --- Телефоны ---
 
