@@ -8,6 +8,7 @@ excludes = ['tkinter', 'matplotlib', 'pandas', 'pytest', 'IPython']
 
 app = Analysis(['app.py'], excludes=excludes, datas=[
     ('assets', 'assets'),
+    ('web', 'web'),
     ('config.yaml', '.'),
     (flet_client, 'flet_client'),
     *collect_data_files('flet'),

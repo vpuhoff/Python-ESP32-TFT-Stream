@@ -13,6 +13,7 @@ from ui.window_picker import WindowPicker
 
 SOURCES = {
     'WINDOW_CAPTURE': ('Окно программы', ft.Icons.WINDOW),
+    'BROWSER_TAB': ('Вкладка Chrome', ft.Icons.TAB),
     'SCREEN_CAPTURE': ('Область экрана', ft.Icons.CROP),
     'CPU_MONITOR': ('Монитор процессора', ft.Icons.MEMORY),
     'PROMETHEUS_MONITOR': ('Метрики Prometheus', ft.Icons.SHOW_CHART),
@@ -23,7 +24,8 @@ SOURCE_NOTES = {
     'PROMETHEUS_MONITOR': 'Адрес сервера и набор метрик задаются в config.yaml: prometheus_url и prometheus_metric_config.',
     'BIOS': 'Неподвижная заставка, удобна для проверки связи и цветов.',
 }
-ALIGNMENTS = {'left': 'Левая часть', 'center': 'Середина', 'right': 'Правая часть'}
+ALIGNMENTS = {'left': 'Левая часть', 'center': 'Середина', 'right': 'Правая часть',
+              'fit': 'Целиком, с полями'}
 
 
 def local_addresses():
@@ -74,7 +76,7 @@ class DisplayPage(ft.Column):
         self._window_title = ft.Text(max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, weight=ft.FontWeight.W_500)
         self._window_process = ft.Text(size=12, color=MUTED)
         self._alignment = ft.Dropdown(
-            label='Если окно шире экрана', border=input_border(),
+            label='Если картинка шире экрана', border=input_border(),
             options=[ft.DropdownOption(key=key, text=text) for key, text in ALIGNMENTS.items()],
             on_select=lambda e: self._save({'crop_alignment': self._alignment.value}))
         self._fallback = ft.Switch(
@@ -86,8 +88,18 @@ class DisplayPage(ft.Column):
                 ft.Column([self._window_title, self._window_process], spacing=2, tight=True, expand=True),
                 ft.FilledButton('Выбрать окно', on_click=self._open_picker),
             ], spacing=14), padding=14, border_radius=12, border=ft.Border.all(1, BORDER)),
-            ft.Row([self._alignment, self._fallback], spacing=20, run_spacing=12, wrap=True),
         ], spacing=16, tight=True)
+        self._fit_options = ft.Row([self._alignment, self._fallback], spacing=20, run_spacing=12, wrap=True)
+
+        self._tab_icon = ft.Icon(ft.Icons.TAB, color=MUTED)
+        self._tab_title = ft.Text(weight=ft.FontWeight.W_500)
+        self._tab_note = ft.Text(size=12, color=MUTED)
+        self._tab_button = ft.FilledButton('Выбрать вкладку', on_click=self._choose_tab)
+        self._tab_options = ft.Container(ft.Row([
+            self._tab_icon,
+            ft.Column([self._tab_title, self._tab_note], spacing=2, tight=True, expand=True),
+            self._tab_button,
+        ], spacing=14), padding=14, border_radius=12, border=ft.Border.all(1, BORDER))
 
         self._region_fields = {
             'left': number_field('Слева', 0, -20000, 20000, 'px'),
@@ -110,7 +122,8 @@ class DisplayPage(ft.Column):
                     ft.Container(self._screen, col={'xs': 12, 'md': 7}),
                     ft.Container(ft.ResponsiveRow(tiles, spacing=12, run_spacing=12), col={'xs': 12, 'md': 5}),
                 ], spacing=16, run_spacing=16),
-                card(ft.Column([ft.Row([self._source]), self._window_options, self._region_options,
+                card(ft.Column([ft.Row([self._source]), self._window_options, self._tab_options,
+                                self._fit_options, self._region_options,
                                 self._source_note], spacing=16, tight=True),
                      'Источник изображения', 'Изменения применяются сразу'),
             ],
@@ -141,9 +154,21 @@ class DisplayPage(ft.Column):
     def _show_source_options(self):
         mode = self._source.value
         self._window_options.visible = mode == 'WINDOW_CAPTURE'
+        self._tab_options.visible = mode == 'BROWSER_TAB'
+        self._fit_options.visible = mode in ('WINDOW_CAPTURE', 'BROWSER_TAB')
+        self._fallback.visible = mode == 'WINDOW_CAPTURE'
+        self._show_tab_state()
         self._region_options.visible = mode == 'SCREEN_CAPTURE'
         self._source_note.value = SOURCE_NOTES.get(mode, '')
         self._source_note.visible = mode in SOURCE_NOTES
+
+    def _show_tab_state(self):
+        shared = self._manager.is_tab_shared()
+        self._tab_icon.color = SUCCESS if shared else MUTED
+        self._tab_title.value = 'Вкладка передаётся' if shared else 'Вкладка не выбрана'
+        self._tab_note.value = ('Не закрывайте в Chrome страницу Display Hub' if shared
+                                else 'В Chrome откроется страница Display Hub, выберите вкладку на ней')
+        self._tab_button.content = 'Сменить вкладку' if shared else 'Выбрать вкладку'
 
     # --- Действия ---
 
@@ -185,6 +210,12 @@ class DisplayPage(ft.Column):
         self.page.show_dialog(picker)
         await picker.refresh()
 
+    async def _choose_tab(self, _):
+        try:
+            await asyncio.to_thread(self._manager.open_share_page)
+        except OSError as error:
+            show_message(self.page, f'Не удалось открыть страницу: {error}', error=True)
+
     async def _apply_region(self, _):
         region = {name: read_number(field) for name, field in self._region_fields.items()}
         self.update()
@@ -203,6 +234,7 @@ class DisplayPage(ft.Column):
     async def refresh(self):
         """Вызывается несколько раз в секунду, пока экран открыт."""
         status = self._manager.status()
+        self._show_tab_state()
         port = self._manager.configs[0]['esp32_port']
 
         if status is None:

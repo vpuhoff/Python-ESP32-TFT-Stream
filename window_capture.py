@@ -106,8 +106,17 @@ def grab_window(handle):
 
 
 def fit_image(image, size, crop_alignment='center'):
-    """Обрезает изображение под пропорции size и масштабирует."""
+    """
+    Обрезает изображение под пропорции size и масштабирует.
+    crop_alignment='fit' показывает изображение целиком, с чёрными полями.
+    """
     width, height = image.size
+    if crop_alignment == 'fit':
+        scale = min(size[0] / width, size[1] / height)
+        inner = max(1, round(width * scale)), max(1, round(height * scale))
+        canvas = Image.new('RGB', size)
+        canvas.paste(image.resize(inner, Image.Resampling.LANCZOS), ((size[0] - inner[0]) // 2, (size[1] - inner[1]) // 2))
+        return canvas
     target_aspect = size[0] / size[1]
     if abs(width / height - target_aspect) > 0.01:
         if width / height > target_aspect:
@@ -119,6 +128,22 @@ def fit_image(image, size, crop_alignment='center'):
             top = (height - new_height) // 2
             image = image.crop((0, top, width, top + new_height))
     return image.resize(size, Image.Resampling.LANCZOS)
+
+
+def _message_font(size):
+    for name in ('segoeui.ttf', 'arial.ttf', 'DejaVuSans.ttf'):  # во встроенном шрифте нет кириллицы
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=size)
+
+
+def draw_message(image, message):
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, *image.size), fill=(17, 19, 24))
+    font = _message_font(max(10, image.size[1] // 12))
+    draw.text((image.size[0] / 2, image.size[1] / 2), message, font=font, fill=(170, 175, 190), anchor='mm')
 
 
 class WindowScreenshotter:
@@ -167,13 +192,6 @@ class WindowScreenshotter:
             screenshot = grab_region()
         if screenshot is None:
             message = 'Окно свёрнуто' if handle is not None else 'Окно не найдено'
-            self._draw_message(target_image, message)
+            draw_message(target_image, message)
             return
         target_image.paste(fit_image(screenshot, target_image.size, self.crop_alignment), (0, 0))
-
-    @staticmethod
-    def _draw_message(image, message):
-        draw = ImageDraw.Draw(image)
-        draw.rectangle((0, 0, *image.size), fill=(17, 19, 24))
-        font = ImageFont.load_default(size=max(10, image.size[1] // 12))
-        draw.text((image.size[0] / 2, image.size[1] / 2), message, font=font, fill=(170, 175, 190), anchor='mm')

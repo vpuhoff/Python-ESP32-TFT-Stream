@@ -5,34 +5,20 @@
 Дисплеи адресуются номером в списке pipelines из config.yaml. Приложение пока
 показывает только первый, но сам менеджер работает с любым количеством.
 """
-import socketserver
-import sys
 import threading
-from http.server import ThreadingHTTPServer
 
 from prometheus_client import MetricsHandler
 
+import browser_capture
 from config_loader import get_app_config
 from config_store import ConfigStore
 from event_log import EVENT_LOG
+from local_http import QuickHTTPServer
 from metrics import ALL_METRICS
 from pipeline import StreamPipeline
 
 SOURCE_NAME = 'Сервер'
 DEFAULT_EXPORTER_PORT = 8000
-
-
-class MetricsServer(ThreadingHTTPServer):
-    """
-    Замена prometheus_client.start_http_server: тот при запуске спрашивает у DNS имя
-    компьютера, и в домашней сети это занимает больше десяти секунд.
-    """
-    daemon_threads = True
-    allow_reuse_address = sys.platform != 'win32'  # в Windows занятый порт должен давать ошибку
-
-    def server_bind(self):
-        socketserver.TCPServer.server_bind(self)
-        self.server_name, self.server_port = self.server_address[:2]
 
 
 class PipelineManager:
@@ -122,6 +108,18 @@ class PipelineManager:
             else:
                 pipeline.reconfigure(self.configs[index])
 
+    # --- Вкладка браузера ---
+
+    def _browser_port(self, index):
+        return self.configs[index].get('browser_capture_port', browser_capture.DEFAULT_PORT)
+
+    def open_share_page(self, index=0):
+        """Открывает в Chrome страницу, на которой выбирают вкладку."""
+        browser_capture.open_share_page(self._browser_port(index))
+
+    def is_tab_shared(self, index=0):
+        return browser_capture.is_sharing(self._browser_port(index))
+
     # --- Экспорт метрик ---
 
     def start_exporter(self):
@@ -131,7 +129,7 @@ class PipelineManager:
         if not port:
             return
         try:
-            server = MetricsServer(('', port), MetricsHandler)
+            server = QuickHTTPServer(('', port), MetricsHandler)
             thread = threading.Thread(target=server.serve_forever, daemon=True, name='MetricsServer')
             thread.start()
             self._exporter = (server, thread)
@@ -158,3 +156,4 @@ class PipelineManager:
         for index in list(self._pipelines):
             self.stop(index)
         self.stop_exporter()
+        browser_capture.close_receivers()

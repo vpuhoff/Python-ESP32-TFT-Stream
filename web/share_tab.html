@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Display Hub: передача вкладки</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+         background: #111318; color: #e3e5ee; font: 16px/1.5 "Segoe UI", system-ui, sans-serif; }
+  main { width: 100%; max-width: 520px; padding: 28px; background: #181b22; border: 1px solid #2a2e38; border-radius: 16px; }
+  h1 { margin: 0 0 8px; font-size: 24px; font-weight: 600; }
+  p { margin: 0 0 20px; color: #a5aabb; }
+  #status { display: flex; align-items: center; gap: 10px; margin-bottom: 20px; color: #e3e5ee; }
+  #status::before { content: ""; flex: none; width: 10px; height: 10px; border-radius: 50%; background: #7d8394; }
+  #status[data-kind="ok"]::before { background: #4ade80; }
+  #status[data-kind="warn"]::before { background: #fbbf24; }
+  #status[data-kind="error"]::before { background: #f87171; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 12px; }
+  button { padding: 11px 20px; border: 0; border-radius: 22px; font: inherit; font-weight: 600; cursor: pointer;
+           background: #b0c6ff; color: #152e60; }
+  button.secondary { background: #2d3341; color: #e3e5ee; }
+  button:focus-visible { outline: 2px solid #e3e5ee; outline-offset: 2px; }
+  [hidden] { display: none !important; }
+  video { display: block; width: 100%; margin-bottom: 20px; border-radius: 10px; background: #050608; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Вкладка на дисплее</h1>
+  <p id="hint">Нажмите кнопку и выберите вкладку. Она будет идти на дисплей, даже если вы откроете другую.</p>
+  <video id="preview" muted autoplay playsinline hidden></video>
+  <div id="status" role="status">Вкладка не выбрана</div>
+  <div class="buttons">
+    <button id="choose">Выбрать вкладку</button>
+    <button id="stop" class="secondary" hidden>Остановить</button>
+  </div>
+</main>
+<script>
+'use strict';
+const byId = (id) => document.getElementById(id);
+const HINT = byId('hint').textContent;
+let current = null;  // { worker, track }
+
+function setStatus(text, kind = '') {
+  byId('status').textContent = text;
+  byId('status').dataset.kind = kind;
+}
+
+function showSharing(stream) {
+  const sharing = Boolean(stream);
+  byId('preview').srcObject = stream;
+  byId('preview').hidden = !sharing;
+  byId('stop').hidden = !sharing;
+  byId('choose').textContent = sharing ? 'Выбрать другую вкладку' : 'Выбрать вкладку';
+  byId('hint').textContent = sharing ? 'Не закрывайте эту страницу, пока вкладка нужна на дисплее.' : HINT;
+  document.title = sharing ? 'Display Hub: вкладка передаётся' : 'Display Hub: передача вкладки';
+}
+
+function finish(text, kind, notify = true) {
+  if (!current) return;
+  const { worker, track } = current;
+  current = null;
+  track.onended = null;
+  track.stop();
+  if (notify) worker.postMessage({ type: 'stop' });
+  else worker.terminate();
+  showSharing(null);
+  setStatus(text, kind);
+}
+
+function onWorkerMessage({ data }, worker) {
+  if (data.type === 'stopped') {
+    worker.terminate();
+    return;
+  }
+  if (current?.worker !== worker) return;
+  if (data.type === 'online') setStatus('Вкладка передаётся на дисплей', 'ok');
+  if (data.type === 'offline') setStatus('Display Hub не отвечает. Передача продолжится, когда он запустится.', 'warn');
+  if (data.type === 'replaced') finish('Вкладку передаёт другая страница Display Hub', 'warn', false);
+}
+
+async function choose() {
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { displaySurface: 'browser', frameRate: { max: 30 } },
+      audio: false,
+      selfBrowserSurface: 'exclude',
+      surfaceSwitching: 'include',
+      monitorTypeSurfaces: 'exclude',
+    });
+  } catch (error) {
+    // Отмена в окне выбора не прерывает уже идущую передачу
+    if (!current) {
+      const cancelled = error.name === 'NotAllowedError';
+      setStatus(cancelled ? 'Вкладка не выбрана' : `Не удалось начать передачу: ${error.message}`, cancelled ? '' : 'error');
+    }
+    return;
+  }
+  finish('', '', false);
+  const [track] = stream.getVideoTracks();
+  track.contentHint = 'detail';
+  const { readable } = new MediaStreamTrackProcessor({ track, maxBufferSize: 1 });
+  const worker = new Worker('/share_tab_worker.js');
+  worker.onmessage = (event) => onWorkerMessage(event, worker);
+  current = { worker, track };
+  track.onended = () => finish('Передача остановлена');
+  showSharing(stream);
+  setStatus('Подключаемся к Display Hub', 'warn');
+  const session = crypto.randomUUID();
+  worker.postMessage({ type: 'start', session, readable }, [readable]);
+}
+
+byId('choose').onclick = choose;
+byId('stop').onclick = () => finish('Передача остановлена');
+if (!navigator.mediaDevices?.getDisplayMedia || !('MediaStreamTrackProcessor' in window)) {
+  byId('choose').disabled = true;
+  setStatus('Этот браузер не умеет передавать вкладку. Откройте страницу в Chrome или Edge.', 'error');
+}
+</script>
+</body>
+</html>

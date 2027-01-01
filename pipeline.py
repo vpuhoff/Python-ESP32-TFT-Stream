@@ -18,6 +18,7 @@ from bios_drawer import draw_bios_on_image
 from cpu_monitor_generator import CpuMonitorGenerator
 from prometheus_monitor_generator import PrometheusMonitorGenerator
 from window_capture import WindowScreenshotter
+from browser_capture import DEFAULT_PORT as DEFAULT_BROWSER_PORT, TabCapture, get_receiver
 from udp_transport import UdpFrameSender
 from event_log import EVENT_LOG
 
@@ -174,7 +175,14 @@ class StreamPipeline:
                     window_handle=self.config.get('window_handle'),
                     resolution=generator_canvas_resolution
                 )
-            elif source_mode == "SCREEN_CAPTURE": 
+            elif source_mode == "BROWSER_TAB":
+                self._generator_instance = TabCapture(
+                    get_receiver(self.config.get('browser_capture_port', DEFAULT_BROWSER_PORT)),
+                    crop_alignment=self.config.get('crop_alignment', 'left'),
+                    resolution=generator_canvas_resolution,
+                    interval=self.config.get('generator_target_interval_sec', 0.05)
+                )
+            elif source_mode == "SCREEN_CAPTURE":
                 capture_region = self.config.get('capture_region')
                 if not capture_region:
                     self._log("capture_region не указан для режима SCREEN_CAPTURE!", "ERROR")
@@ -319,7 +327,7 @@ class StreamPipeline:
                     elif source_mode == "BIOS":
                         generated_image = Image.new('RGB', canvas_resolution)
                         draw_bios_on_image(generated_image) # TODO: Передать параметры шрифта/цветов из config если нужно
-                    elif self._generator_instance: # CPU_MONITOR или PROMETHEUS_MONITOR или WINDOW_CAPTURE
+                    elif self._generator_instance: # CPU_MONITOR, PROMETHEUS_MONITOR, WINDOW_CAPTURE или BROWSER_TAB
                         if self._generator_instance.resolution != canvas_resolution and source_mode != "PROMETHEUS_MONITOR": # Prometheus может иметь свою логику разрешения
                              self._log(f"Разрешение генератора ({source_mode}) {self._generator_instance.resolution} не совпадает с целевым холстом {canvas_resolution}!", "WARN")
                         

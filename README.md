@@ -11,6 +11,7 @@ Turns a small TFT display on an ESP32-C3 into a wireless second screen for a PC.
 * **Desktop app (Display Hub, in Russian):** live preview of the display, connection status, image source, event log and settings. Changes apply without restarting the server.
 * **Image sources:**
     * the window of a chosen program, picked from a list of open windows;
+    * a Chrome tab, even when it is in the background or covered by other windows;
     * a screen region or the whole desktop;
     * a dashboard of metrics from Prometheus;
     * a CPU monitor with a graph for every core;
@@ -89,6 +90,17 @@ On the first start Flet downloads its desktop client, so an internet connection 
 
 Changes are saved to `config.yaml`; comments in the file are kept. The app manages the first display from `pipelines`.
 
+To show a Chrome tab:
+
+1.  Choose **Вкладка Chrome** (Chrome tab) as the source and press **Выбрать вкладку** (choose a tab). A local Display Hub page opens in Chrome.
+2.  Press the button on that page and pick a tab in Chrome's own dialog. No extension is needed; Edge works too.
+3.  Keep the Display Hub page open: it sends the picture. You can switch to other tabs or cover the browser with other windows.
+
+* Chrome asks for the tab again after the page or the browser is closed. Restarting Display Hub does not stop sharing.
+* Avoid minimizing the browser: Chrome may stop drawing the tab.
+* Protected video, such as films on streaming services, may come out black.
+* Frames go only to `localhost`, and only the Display Hub page can send them.
+
 About window capture:
 
 * A window is captured as an area of the screen, so anything covering it appears on the display too.
@@ -103,7 +115,7 @@ To run without a window, or to serve several displays:
 python server.py
 ```
 
-Do not run it together with the app: they use the same ports.
+Do not run it together with the app: they use the same ports. For a Chrome tab, open `http://localhost:8890/` in Chrome yourself.
 
 ### Windows build
 
@@ -129,10 +141,11 @@ Everything is stored in `config.yaml`. Another file can be given in the `APP_CON
 |---|---|
 | `esp32_port` | TCP port the board connects to |
 | `target_width`, `target_height` | Display resolution |
-| `image_source_mode` | `WINDOW_CAPTURE`, `SCREEN_CAPTURE`, `PROMETHEUS_MONITOR`, `CPU_MONITOR` or `BIOS` |
+| `image_source_mode` | `WINDOW_CAPTURE`, `BROWSER_TAB`, `SCREEN_CAPTURE`, `PROMETHEUS_MONITOR`, `CPU_MONITOR` or `BIOS` |
 | `window_title`, `window_process` | Part of the window title and, optionally, the program, such as `chrome.exe` |
 | `window_fallback_to_desktop` | Show the desktop when the window is not available (`true` by default) |
-| `crop_alignment` | Which part of a wide window to keep: `left`, `center` or `right` |
+| `crop_alignment` | Which part of a wide window or tab to keep: `left`, `center` or `right`; `fit` shows all of it with black bars |
+| `browser_capture_port` | Local port of the page for choosing a Chrome tab, 8890 by default |
 | `capture_region` | Screen region: `{left: 0, top: 0, width: 640, height: 480}` |
 | `gamma`, `wb_scale` | Colour correction; gamma 1.0 leaves colours unchanged, more is darker |
 | `target_fps` | Frame rate the adaptive threshold aims for |
@@ -173,6 +186,8 @@ prometheus_grid_layout:
 | `pipeline_manager.py` | Starts, stops and reconfigures displays for the app |
 | `config_loader.py`, `config_store.py` | Reading `config.yaml` and changing it without losing comments |
 | `window_capture.py` | List of windows and window capture |
+| `browser_capture.py`, `web/` | Chrome tab: receiving frames and the page that sends them |
+| `local_http.py` | HTTP server for that page and the metrics |
 | `prometheus_monitor_generator.py`, `graphics_engine.py` | Metrics dashboard: data and drawing |
 | `cpu_monitor_generator.py`, `bios_drawer.py` | CPU monitor and BIOS screen |
 | `udp_transport.py` | UDP transfer with recovery of lost packets |
@@ -198,7 +213,7 @@ prometheus_grid_layout:
 ## Ideas for Improvement
 
 * Several displays in the app; the server already supports them.
-* Capture of windows covered by other windows.
+* Capture of program windows covered by other windows; Chrome tabs already work this way.
 * Simple lossless compression, such as run-length encoding.
 
 ## License
