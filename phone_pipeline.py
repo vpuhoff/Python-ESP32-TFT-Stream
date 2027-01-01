@@ -4,6 +4,9 @@
 
 H.264 передаёт только изменения, поэтому движение идёт плавнее. Графики меняются редко,
 и для них остаётся JPEG: в нём чётче мелкий цветной текст.
+
+Вкладку сжимает сам Chrome, обычно на видеокарте, а отсюда уходит готовый поток. Если Chrome не может
+или нужна правка цвета, вкладка сжимается здесь, как окна и экран.
 """
 import dataclasses
 import io
@@ -11,6 +14,7 @@ import queue
 import threading
 import time
 
+from browser_capture import DEFAULT_PORT as DEFAULT_BROWSER_PORT, get_receiver
 from phone_server import STATUS_STOPPED, STATUS_STREAMING
 from pipeline import StreamPipeline
 from video_encoder import H264Encoder, is_available as video_available
@@ -27,6 +31,9 @@ MAX_FLUSH_FRAMES = 8     # когда картинка замерла, прот�
 VIDEO_TIMEOUT = 4.0      # телефон на связи, но столько времени ничего не показал: декодер завис
 SHARP_QUALITY = 95
 SHARP_DELAY = 0.4        # когда картинка замерла, один раз досылаем её без заметных артефактов
+PREVIEW_INTERVAL = 1.0   # поток из Chrome здесь не распаковываем, картинку для приложения берём отдельно
+DIRECT_MAX_RATE = 6_000_000  # бит/с: в шумном Wi-Fi 2,4 ГГц больше дало бы паузы
+DIRECT_TIMEOUT = 6.0     # за это время Chrome должен прислать начало потока
 
 
 def is_phone(config):
@@ -45,6 +52,7 @@ class PhonePipeline(StreamPipeline):
         self._phones = phones
         self._connection = None
         self._video = False
+        self._direct = False    # поток H.264 готовит Chrome
         self._channel_table = self._build_channel_table()
 
     def get_status(self):
@@ -63,6 +71,18 @@ class PhonePipeline(StreamPipeline):
             return None
         return [min(255, max(0, round((value / 255) ** gamma * scale * 255)))
                 for scale in balance for value in range(256)]
+
+    def _tab_receiver(self):
+        return get_receiver(self.config.get('browser_capture_port', DEFAULT_BROWSER_PORT))
+
+    def _direct_available(self):
+        if (self.config['image_source_mode'] != 'BROWSER_TAB' or self._channel_table
+                or str(self.config.get('phone_codec', 'auto')).lower() != 'auto'):
+            return False
+        try:
+            return self._tab_receiver().video_ready
+        except OSError:
+            return False  # порт занят, об этом скажет подготовка источника
 
     def _listening_loop(self):
         self._log('Ждём телефон.')
@@ -89,12 +109,14 @@ class PhonePipeline(StreamPipeline):
         screen_size = connection.screen_size
         width, height = stream_size(screen_size, self.config.get('phone_max_side', DEFAULT_MAX_SIDE))
         target_fps = max(1.0, self.config.get('target_fps', 20.0))
-        self.config = {**self.config, 'target_width': width, 'target_height': height,
-                       'generator_target_interval_sec': 1.0 / target_fps}
-        self._connection = connection
         video = connection.video
-        self._video = (video and video_available() and self.config['image_source_mode'] in VIDEO_SOURCES
-                       and str(self.config.get('phone_codec', 'auto')).lower() != 'jpeg')
+        self._direct = video and self._direct_available()
+        self.config = {**self.config, 'target_width': width, 'target_height': height,
+                       'generator_target_interval_sec': PREVIEW_INTERVAL if self._direct else 1.0 / target_fps}
+        self._connection = connection
+        self._video = self._direct or (
+            video and video_available() and self.config['image_source_mode'] in VIDEO_SOURCES
+            and str(self.config.get('phone_codec', 'auto')).lower() != 'jpeg')
         self.pipeline_internal_stop_event.clear()
         if self._pending_config is not None:
             return
@@ -104,17 +126,18 @@ class PhonePipeline(StreamPipeline):
                 self.pipeline_internal_stop_event.wait(2.0)
                 return
             self._error = None
-            self._log(f'Телефон {connection.address} подключён, кадр {width}x{height}, {"H.264" if self._video else "JPEG"}.')
+            codec = 'H.264 из Chrome' if self._direct else 'H.264' if self._video else 'JPEG'
+            self._log(f'Телефон {connection.address} подключён, кадр {width}x{height}, {codec}.')
             self._client_address = connection.address
             self.metrics['reconnections_total'].labels(pipeline_name=self.name).inc()
             connection.send_status(STATUS_STREAMING)
             self._generator_thread = threading.Thread(target=self._generator_loop, daemon=True, name=f'{self.name}_Gen')
-            self._consumer_thread = threading.Thread(target=self._consumer_loop, daemon=True, name=f'{self.name}_Con')
+            self._consumer_thread = threading.Thread(target=self._direct_loop if self._direct else self._consumer_loop, daemon=True, name=f'{self.name}_Con')
             self._generator_thread.start()
             self._consumer_thread.start()
             while (self._consumer_thread.is_alive() and not self.global_server_stop_event.is_set()
                    and not connection.closed and connection.screen_size == screen_size
-                   and connection.video == video):
+                   and connection.video == video and self._direct == (video and self._direct_available())):
                 self._consumer_thread.join(timeout=0.1)
         finally:
             self._cleanup_active_session()
@@ -128,6 +151,65 @@ class PhonePipeline(StreamPipeline):
                 frame = self.frames_queue.get_nowait()
             except queue.Empty:
                 return frame
+
+    def _direct_loop(self):
+        """Пересылает телефону поток H.264, который сжимает страница с вкладкой."""
+        size = self.config['target_width'], self.config['target_height']
+        alignment = self.config.get('crop_alignment', 'left')  # как у TabCapture
+        quality = min(95, max(30, self.config.get('jpeg_quality', DEFAULT_QUALITY)))
+        fps = max(1.0, self.config.get('target_fps', 20.0))
+        connection = self._connection
+        receiver = self._tab_receiver()
+        video = receiver.open_video(size, alignment, fps, round(41 - quality / 5), DIRECT_MAX_RATE)
+        deadline = time.perf_counter() + DIRECT_TIMEOUT
+        started = False
+        repeats = 0
+        still = None            # чёткий кадр ждёт, пока телефон покажет всё видео: иначе оно ляжет поверх
+        blocked_since = None
+        stopped = (self.pipeline_internal_stop_event, self.global_server_stop_event)
+        try:
+            connection.start_video(size)
+            while not any(event.is_set() for event in stopped) and not connection.closed:
+                if not started and video.error is None and time.perf_counter() > deadline:
+                    video.error = 'нет кадров'
+                if video.error is not None:
+                    self._log(f'Chrome не смог сжать видео ({video.error}), сжимаем сами.', 'WARN')
+                    break
+                try:
+                    self._last_sent_image = self.frames_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                if not connection.wait_until_shown(MAX_VIDEO_IN_FLIGHT, 0.2):
+                    blocked_since = blocked_since or time.perf_counter()
+                    if time.perf_counter() - blocked_since > VIDEO_TIMEOUT:
+                        connection.drop_video('видео не показывается')
+                        break
+                    continue
+                blocked_since = None
+                if still and connection.settled(repeats, 0.1):
+                    self._send_image(still, SHARP_QUALITY, time.perf_counter())
+                    still = None
+                try:
+                    kind, data = video.get(0.05 if still else 0.2)
+                except queue.Empty:
+                    continue
+                if kind == 'still':
+                    still = data if data.size == size else fit_image(data, size, alignment)
+                    continue
+                still = None
+                if not started:
+                    started = True
+                    self._log('Видео сжимает Chrome ' + ('на видеокарте.' if video.hardware else 'на процессоре.'))
+                repeats = repeats + 1 if kind == 'repeat' else 0
+                connection.send_frame(data, video=True)
+                if kind == 'frame':
+                    self._sent_frames.append((time.perf_counter(), len(data)))
+                    self.metrics['frames_processed_total'].labels(pipeline_name=self.name).inc()
+                    self.metrics['packet_size_bytes'].labels(pipeline_name=self.name).observe(len(data))
+        except OSError:
+            self.metrics['connection_errors_total'].labels(pipeline_name=self.name).inc()
+        finally:
+            receiver.close_video(video)
 
     def _consumer_loop(self):
         size = self.config['target_width'], self.config['target_height']

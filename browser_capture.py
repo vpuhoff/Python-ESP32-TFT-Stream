@@ -6,14 +6,19 @@
 в стандартном окне Chrome, и страница присылает сюда уменьшенные кадры. Вкладка передаётся,
 даже если её закрывают другие окна или открыта другая вкладка.
 
+Для телефона страница сжимает вкладку в H.264 сама (TabVideo), приложение только пересылает поток.
+
 Сервер доступен только с этого компьютера и принимает кадры только от своей страницы.
 """
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler
 
@@ -32,8 +37,41 @@ PAGES = {
     '/share_tab_worker.js': ('share_tab_worker.js', 'text/javascript; charset=utf-8'),
 }
 MAX_SIDE = 4096
+MAX_VIDEO_CHUNK = 2 * 1024 * 1024  # больше не примет и телефон
+VIDEO_KINDS = ('frame', 'repeat', 'still', 'error')
 SILENCE_TIMEOUT = 6.0   # страница отзывается раз в секунду; дольше молчит, значит закрыта
 READ_TIMEOUT = 2.0      # кадры нужны, пока их забирает хотя бы один дисплей
+
+
+class TabVideo:
+    """
+    Поток H.264, который страница сжимает для одного телефона. Ответ на каждый кусок страница ждёт,
+    пока его не заберут: так она не сжимает больше, чем телефон успевает показать.
+    """
+
+    def __init__(self, size, alignment, fps, quantizer, max_bitrate):
+        self.id = uuid.uuid4().hex
+        self.spec = {'id': self.id, 'width': size[0], 'height': size[1], 'alignment': alignment,
+                     'fps': fps, 'quantizer': quantizer, 'maxBitrate': max_bitrate}
+        self.error = None
+        self.hardware = False
+        self._chunks = queue.Queue()
+        self._closed = threading.Event()
+
+    def put(self, kind, data):
+        taken = threading.Event()
+        self._chunks.put((kind, data, taken))
+        while not taken.wait(0.1) and not self._closed.is_set():
+            pass
+
+    def get(self, timeout):
+        """Возвращает (вид, данные) или бросает queue.Empty. frame и repeat - это H.264, still - несжатый кадр."""
+        kind, data, taken = self._chunks.get(timeout=timeout)
+        taken.set()
+        return kind, data
+
+    def close(self):
+        self._closed.set()
 
 
 class TabReceiver:
@@ -48,6 +86,8 @@ class TabReceiver:
         self._frame_id = 0
         self._sequence = -1  # номер последнего кадра у страницы
         self._last_contact = 0.0
+        self._videos = {}   # номер -> TabVideo
+        self._page_video = False  # страница умеет сжимать видео
         self._readers = {}  # дисплей -> (когда забирал кадр, размер, интервал)
         self._server = QuickHTTPServer(('127.0.0.1', port), _Handler)
         self._server.receiver = self
@@ -68,6 +108,9 @@ class TabReceiver:
 
     def close(self):
         self.closed = True  # открытые соединения завершатся при следующем запросе
+        with self._lock:
+            for video in self._videos.values():
+                video.close()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=2)
@@ -82,21 +125,42 @@ class TabReceiver:
                 return None
             return self._frame_id, self._image
 
+    @property
+    def video_ready(self):
+        """Вкладка передаётся, и страница может сжимать её сама."""
+        with self._lock:
+            return self._page_video and self._is_sharing()
+
+    def open_video(self, *args):
+        video = TabVideo(*args)
+        with self._lock:
+            self._videos[video.id] = video
+        return video
+
+    def close_video(self, video):
+        video.close()
+        with self._lock:
+            self._videos.pop(video.id, None)
+            if video.error:
+                self._page_video = False  # до новой передачи вкладки больше не просим
+
     # --- Для страницы ---
 
-    def begin(self, session):
+    def begin(self, session, video=False):
         """Новая передача заменяет прежнюю, даже если та идёт с другой страницы."""
         with self._lock:
             self._session, self._image, self._sequence = session, None, -1
+            self._page_video = video
             self._last_contact = time.monotonic()
         EVENT_LOG.add('INFO', SOURCE_NAME, 'Передача вкладки началась')
         return self._state()
 
-    def accept(self, session, image=None, sequence=None):
+    def accept(self, session, image=None, sequence=None, video=False):
         """Принимает кадр или сигнал «я на связи». None, если передачу ведёт другая страница."""
         with self._lock:
             if self._session is None:
-                self._session, self._sequence = session, -1  # приложение перезапустили, а страница осталась открытой
+                # Приложение перезапустили, а страница осталась открытой
+                self._session, self._sequence, self._page_video = session, -1, video
             elif session != self._session:
                 return None
             self._last_contact = time.monotonic()
@@ -106,6 +170,22 @@ class TabReceiver:
                 self._image = image
                 self._frame_id += 1
         return self._state()
+
+    def accept_video(self, session, identifier, kind, data, hardware):
+        """Отвечает, когда кусок забрали. Что поток уже закрыт, страница увидит по ответу."""
+        state = self.accept(session, video=True)
+        if state is None:
+            return None
+        with self._lock:
+            video = self._videos.get(identifier)
+        if video is None:
+            return state
+        if kind == 'error':
+            video.error = data or 'неизвестная ошибка'
+            return state
+        video.hardware = hardware
+        video.put(kind, data)
+        return self.accept(session, video=True)
 
     def end(self, session):
         with self._lock:
@@ -123,6 +203,7 @@ class TabReceiver:
             sizes = [size for _, size, _ in active.values()] or [(320, 240)]
             return {
                 'active': bool(active),
+                'videos': [video.spec for video in self._videos.values()],
                 'needFrame': self._image is None,
                 'width': max(width for width, _ in sizes),
                 'height': max(height for _, height in sizes),
@@ -180,24 +261,38 @@ class _Handler(BaseHTTPRequestHandler):
             sequence = int(self.headers['X-Sequence']) if 'X-Sequence' in self.headers else None
         except ValueError:
             return self._reply(400)
-        is_frame = self.path == '/frame'
-        expected = width * height * 4 if is_frame else 0
-        if length != expected or (is_frame and not (0 < width <= MAX_SIDE and 0 < height <= MAX_SIDE)):
+        kind = self.headers.get('X-Kind') if self.path == '/video' else None
+        if self.path == '/video' and kind not in VIDEO_KINDS:
+            return self._reply(400)
+        is_frame = self.path == '/frame' or kind == 'still'
+        if kind in ('frame', 'repeat'):
+            if not 0 < length <= MAX_VIDEO_CHUNK:
+                return self._reply(400)
+        elif length != (width * height * 4 if is_frame else 0) or (is_frame and not (0 < width <= MAX_SIDE and 0 < height <= MAX_SIDE)):
             return self._reply(400)
         body = self.rfile.read(length)
         if len(body) != length:
             self.close_connection = True
             return None
 
+        if is_frame:
+            body = Image.frombytes('RGB', (width, height), body, 'raw', 'RGBX')
+        elif kind == 'error':
+            body = urllib.parse.unquote(self.headers.get('X-Reason', ''))[:200]
+        video = self.headers.get('X-Video') == '1'
+
         receiver = self.server.receiver
         if receiver.closed:
             return self._reply(503)
         if self.path == '/start':
-            state = receiver.begin(session)
+            state = receiver.begin(session, video)
+        elif kind:
+            state = receiver.accept_video(session, self.headers.get('X-Stream'), kind, body,
+                                          self.headers.get('X-Hardware') == '1')
         elif is_frame:
-            state = receiver.accept(session, Image.frombytes('RGB', (width, height), body, 'raw', 'RGBX'), sequence)
+            state = receiver.accept(session, body, sequence, video)
         elif self.path == '/ping':
-            state = receiver.accept(session)
+            state = receiver.accept(session, video=video)
         elif self.path == '/stop':
             receiver.end(session)
             state = {}

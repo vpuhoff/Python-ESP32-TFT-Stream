@@ -121,6 +121,7 @@ To use an Android phone as a display:
 
 * Tap the picture on the phone to connect to another computer. If the PC is not found, enter its address there.
 * Windows, the screen and Chrome tabs are sent as H.264 video, up to 60 frames per second if the frame rate in the settings allows it. Dashboards are sent as JPEG, which keeps small coloured text sharper.
+* For a phone, Chrome compresses the tab itself, on the graphics card if possible, which takes most of the load off the PC's processor. If it cannot, Display Hub compresses the tab. The log shows who compresses the video and which decoder the phone uses, hardware or software.
 * Sharpness, picture quality and frame rate are in the settings. Lower them if the phone is old or Wi-Fi is weak.
 * **Забыть телефон** (forget the phone) in the settings takes the permission back.
 * The connection is not encrypted, so use it only in a network you trust.
@@ -132,7 +133,7 @@ To show a Chrome tab:
 2.  Press the button on that page and pick a tab in Chrome's own dialog. No extension is needed; Edge works too.
 3.  Keep the Display Hub page open: it sends the picture. You can switch to other tabs or cover the browser with other windows.
 
-* Chrome asks for the tab again after the page or the browser is closed. Restarting Display Hub does not stop sharing.
+* Chrome asks for the tab again after the page or the browser is closed. Restarting Display Hub does not stop sharing. After updating Display Hub, reload the page and choose the tab again.
 * Avoid minimizing the browser: Chrome may stop drawing the tab.
 * Protected video, such as films on streaming services, may come out black.
 * Frames go only to `localhost`, and only the Display Hub page can send them.
@@ -190,7 +191,7 @@ Everything is stored in `config.yaml`. Another file can be given in the `APP_CON
 | `udp_enabled`, `udp_max_rate_kbps` | UDP transfer and its speed limit, KB/s |
 | `type`, `phone_id` | `ANDROID` and the phone's identifier; the app adds them when a phone is allowed |
 | `phone_max_side`, `jpeg_quality` | Phones: longest side of the picture (1280 by default) and picture quality (85), for both JPEG and H.264 |
-| `phone_codec` | Phones: `jpeg` turns H.264 off; `auto` by default |
+| `phone_codec` | Phones: `auto` by default; `x264` stops Chrome from compressing its tab itself, `jpeg` turns H.264 off |
 | `phone_port` | TCP port for phones, in `global_settings`; 8887 by default, 0 turns phones off |
 | `prometheus_exporter_port` | Port of the server's own metrics, in `global_settings`; 0 turns them off |
 
@@ -219,7 +220,7 @@ prometheus_grid_layout:
 4.  Frames go to UDP port 8889 on the board. After each frame the board reports missing packets over TCP, and the server resends those areas with the next frame. The protocol is described in `udp_transport.py`.
 5.  The board draws every packet at once with `TFT_eSPI.pushImage()` and reconnects if the connection is lost.
 
-Phones find the PC with a broadcast to UDP port 8886 and connect to TCP port 8887. The phone reports its screen size, and the server sends frames of matching proportions, never more than a few ahead of what the phone has shown. Moving pictures go as H.264, which carries only the changes and needs about a tenth of the JPEG traffic; the phone decodes it with its video decoder. If the decoder fails or hangs, the server switches to JPEG. When the picture stops changing, it is sent once more as a high-quality JPEG. The protocol is described in `phone_server.py`.
+Phones find the PC with a broadcast to UDP port 8886 and connect to TCP port 8887. The phone reports its screen size, and the server sends frames of matching proportions, never more than a few ahead of what the phone has shown. Moving pictures go as H.264, which carries only the changes and needs about a tenth of the JPEG traffic; the phone decodes it with its video decoder. A Chrome tab is compressed by Chrome itself, on the graphics card if possible, and the server only passes the stream on; windows, the screen and tabs with colour correction are compressed by the server. If the decoder fails or hangs, the server switches to JPEG. When the picture stops changing, it is sent once more as a high-quality JPEG. The protocol is described in `phone_server.py`.
 
 | File | Purpose |
 |---|---|
@@ -229,7 +230,7 @@ Phones find the PC with a broadcast to UDP port 8886 and connect to TCP port 888
 | `pipeline_manager.py` | Starts, stops and reconfigures displays for the app |
 | `config_loader.py`, `config_store.py` | Reading `config.yaml` and changing it without losing comments |
 | `window_capture.py` | List of windows and window capture |
-| `browser_capture.py`, `web/` | Chrome tab: receiving frames and the page that sends them |
+| `browser_capture.py`, `web/` | Chrome tab: receiving frames or H.264 and the page that sends them |
 | `local_http.py` | HTTP server for that page and the metrics |
 | `prometheus_monitor_generator.py`, `graphics_engine.py` | Metrics dashboard: data and drawing |
 | `cpu_monitor_generator.py`, `bios_drawer.py` | CPU monitor and BIOS screen |
@@ -251,6 +252,7 @@ Phones find the PC with a broadcast to UDP port 8886 and connect to TCP port 888
 * **Red and blue are swapped:** change `TFT_RGB_ORDER` in `tft_setup.h`.
 * **Colours are inverted:** change `tft.invertDisplay(false)` in `setup()`.
 * **Too dark or too light:** adjust the gamma in the app.
+* **Video on the phone stutters:** in a busy 2.4 GHz band Wi-Fi may pause for up to a second. Choose a less crowded channel (1, 6 or 11) and 20 MHz width on the router, or move the phone closer to it.
 * **The display flickers:** add the capacitors listed above. The firmware already turns off Wi-Fi sleep and lowers the transmitter power.
 * **Slow updates:** check that the app shows UDP as the protocol; if it shows TCP, upload the current firmware. Raising the colour threshold also helps.
 * **Blocky colours in motion:** lower `max_dirty_rect_threshold`.
