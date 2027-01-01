@@ -57,7 +57,7 @@ class StreamPipeline:
     def __init__(self, device_config, global_server_stop_event, prometheus_metrics_objects):
         self.config = device_config
         self.name = self.config.get('name', 'UnnamedPipeline')
-        self.port = self.config['esp32_port'] # Обязательный параметр
+        self.port = self.config.get('esp32_port') # У телефона своего порта нет
         self.global_server_stop_event = global_server_stop_event
         self.metrics = prometheus_metrics_objects # Словарь с объектами метрик Prometheus
 
@@ -134,6 +134,8 @@ class StreamPipeline:
         self._log("Инициализация настроек для генератора...", "DEBUG")
         source_mode = self.config['image_source_mode']
         generator_canvas_resolution = (self.config['target_width'], self.config['target_height'])
+        # Размеры шрифтов в настройках рассчитаны на экран 320x240
+        font_scale = max(1.0, min(generator_canvas_resolution[0] / 320, generator_canvas_resolution[1] / 240))
 
         # Очистка предыдущих экземпляров (важно при переподключении клиента)
         if self._generator_instance and hasattr(self._generator_instance, 'stop'):
@@ -162,9 +164,9 @@ class StreamPipeline:
                     history_length=self.config.get('prometheus_history_length', 120),
                     update_interval=self.config.get('prometheus_update_interval', 1.0),
                     # Передача размеров шрифтов из конфига, которые вызывают ошибку:
-                    title_font_size=self.config.get('prometheus_title_font_size', 18),
-                    value_font_size=self.config.get('prometheus_value_font_size', 36),
-                    unit_font_size=self.config.get('prometheus_unit_font_size', 20),
+                    title_font_size=round(self.config.get('prometheus_title_font_size', 18) * font_scale),
+                    value_font_size=round(self.config.get('prometheus_value_font_size', 36) * font_scale),
+                    unit_font_size=round(self.config.get('prometheus_unit_font_size', 20) * font_scale),
                 )
             elif source_mode == "WINDOW_CAPTURE":
                 self._generator_instance = WindowScreenshotter(

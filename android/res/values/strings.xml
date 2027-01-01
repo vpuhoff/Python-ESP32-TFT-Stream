@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Display Hub</string>
+    <string name="searching">Looking for your computer</string>
+    <string name="searching_note">Open Display Hub on the computer. Both devices must be on the same network.</string>
+    <string name="connecting">Connecting to %1$s</string>
+    <string name="connecting_note">Make sure Display Hub is running on the computer and this address is correct.</string>
+    <string name="pending">Allow this phone on %1$s</string>
+    <string name="pending_note">Display Hub on the computer shows a request. Check that the code matches, then press Allow.</string>
+    <string name="waiting">No picture yet</string>
+    <string name="waiting_note">The phone is connected to %1$s. Check the source and start this display in Display Hub.</string>
+    <string name="stopped">Display stopped</string>
+    <string name="stopped_note">Start it in Display Hub on %1$s and the picture will return.</string>
+    <string name="rejected">Access denied</string>
+    <string name="rejected_note">This phone was declined or removed on %1$s. Reopen the app to ask again.</string>
+    <string name="outdated">Update needed</string>
+    <string name="outdated_note">Display Hub versions on the phone and the computer do not match. Update both.</string>
+    <string name="enter_address">Enter computer address</string>
+    <string name="other_computer">Other computer</string>
+    <string name="address_title">Computer address</string>
+    <string name="address_note">Needed only if the computer is not found automatically. The address is shown in Display Hub.</string>
+    <string name="address_error">Example: 192.168.1.10</string>
+    <string name="connect">Connect</string>
+    <string name="search_automatically">Find automatically</string>
+</resources>

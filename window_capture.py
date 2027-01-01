@@ -142,7 +142,11 @@ def _message_font(size):
 def draw_message(image, message):
     draw = ImageDraw.Draw(image)
     draw.rectangle((0, 0, *image.size), fill=(17, 19, 24))
-    font = _message_font(max(10, image.size[1] // 12))
+    size = max(10, image.size[1] // 12)
+    font = _message_font(size)
+    width = font.getlength(message)
+    if width > image.size[0] * 0.9:  # на вертикальном экране текст иначе не помещается
+        font = _message_font(max(8, int(size * image.size[0] * 0.9 / width)))
     draw.text((image.size[0] / 2, image.size[1] / 2), message, font=font, fill=(170, 175, 190), anchor='mm')
 
 

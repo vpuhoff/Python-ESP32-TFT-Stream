@@ -3,3 +3,4 @@ screenshot_resized.png
 /secrets.h
 /build/
 /dist/
+/android/signing.p12

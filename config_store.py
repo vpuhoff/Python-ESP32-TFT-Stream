@@ -35,6 +35,42 @@ class ConfigStore:
     def set_pipeline_values(self, index, values):
         self._set_values(('pipelines', index), values)
 
+    def add_pipeline(self, values):
+        """Добавляет дисплей в конец списка pipelines."""
+        text, items, expected = self._read_pipelines()
+        newline = '\r\n' if '\r\n' in text else '\n'
+        indent = ' ' * text[text.rfind('\n', 0, items[-1].start_mark.index) + 1:items[-1].start_mark.index].index('-')
+        block = ''.join(f"{newline}{indent}{'  ' if number else '- '}{key}: {_to_yaml(value)}"
+                        for number, (key, value) in enumerate(values.items()))
+        line_end = self._line_end(text, _last_leaf(items[-1]).end_mark.index)
+        expected['pipelines'].append(dict(values))
+        self._write(text[:line_end] + newline + block + text[line_end:], expected)
+
+    def remove_pipeline(self, index):
+        """Удаляет дисплей из списка pipelines; последний оставшийся удалить нельзя."""
+        text, items, expected = self._read_pipelines()
+        if len(items) < 2:
+            raise ValueError('нельзя удалить единственный дисплей')
+        start = text.rfind('\n', 0, items[index].start_mark.index) + 1
+        end = self._line_end(text, _last_leaf(items[index]).end_mark.index)
+        before = text[:start].rstrip('\r\n') + text[end:]
+        del expected['pipelines'][index]
+        self._write(before, expected)
+
+    def _read_pipelines(self):
+        with open(self.path, encoding='utf-8', newline='') as file:
+            text = file.read()
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+        node = next((value for key, value in root.value if key.value == 'pipelines'), None)
+        if not isinstance(node, yaml.SequenceNode) or node.flow_style or not node.value:
+            raise ValueError(f"Список pipelines в {self.path} нельзя изменить автоматически")
+        return text, node.value, yaml.safe_load(text)
+
+    @staticmethod
+    def _line_end(text, position):
+        end = text.find('\n', position)
+        return len(text) if end < 0 else end - (text[end - 1] == '\r')
+
     def set_global_values(self, values):
         self._set_values(('global_settings',), values)
 
@@ -79,6 +115,9 @@ class ConfigStore:
 
         for start, end, replacement in sorted(edits, reverse=True):
             text = text[:start] + replacement + text[end:]
+        self._write(text, expected)
+
+    def _write(self, text, expected):
         if yaml.safe_load(text) != expected:
             raise ValueError(f"Не удалось безопасно изменить {self.path}, файл не тронут")
 

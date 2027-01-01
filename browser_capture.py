@@ -47,9 +47,7 @@ class TabReceiver:
         self._image = None
         self._frame_id = 0
         self._last_contact = 0.0
-        self._last_read = 0.0
-        self._target_size = (320, 240)
-        self._interval = 0.05
+        self._readers = {}  # дисплей -> (когда забирал кадр, размер, интервал)
         self._server = QuickHTTPServer(('127.0.0.1', port), _Handler)
         self._server.receiver = self
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True, name='TabReceiver')
@@ -75,12 +73,10 @@ class TabReceiver:
 
     # --- Для дисплея ---
 
-    def read(self, target_size, interval):
+    def read(self, reader, target_size, interval):
         """Возвращает (номер, кадр) или None, если вкладка не передаётся."""
         with self._lock:
-            self._last_read = time.monotonic()
-            self._target_size = target_size
-            self._interval = interval
+            self._readers[reader] = time.monotonic(), target_size, interval
             if not self._is_sharing() or self._image is None:
                 return None
             return self._frame_id, self._image
@@ -117,12 +113,17 @@ class TabReceiver:
 
     def _state(self):
         with self._lock:
+            now = time.monotonic()
+            active = {reader: entry for reader, entry in self._readers.items() if now - entry[0] < READ_TIMEOUT}
+            self._readers = active
+            # Вкладку могут показывать несколько дисплеев: кадра должно хватить самому большому
+            sizes = [size for _, size, _ in active.values()] or [(320, 240)]
             return {
-                'active': time.monotonic() - self._last_read < READ_TIMEOUT,
+                'active': bool(active),
                 'needFrame': self._image is None,
-                'width': self._target_size[0],
-                'height': self._target_size[1],
-                'interval': round(self._interval * 1000),
+                'width': max(width for width, _ in sizes),
+                'height': max(height for _, height in sizes),
+                'interval': round(min((interval for _, _, interval in active.values()), default=0.05) * 1000),
             }
 
 
@@ -215,7 +216,7 @@ class TabCapture:
         self._fitted = None
 
     def draw_frame(self, target_image):
-        frame = self._receiver.read(target_image.size, self._interval)
+        frame = self._receiver.read(id(self), target_image.size, self._interval)
         if frame is None:
             draw_message(target_image, 'Вкладка не выбрана')
             return

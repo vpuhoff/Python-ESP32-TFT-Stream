@@ -15,6 +15,7 @@ VENV = os.path.join(ROOT, 'build', 'venv')
 PYTHON = os.path.join(VENV, 'Scripts', 'python.exe')
 OUTPUT = os.path.join(ROOT, 'dist', 'DisplayHub')
 CONFIG = os.path.join(OUTPUT, 'config.yaml')
+ANDROID_APP = os.path.join(ROOT, 'dist', 'DisplayHub.apk')  # собирает android/build.py
 PYINSTALLER = 'pyinstaller==6.22.3'
 
 
@@ -59,6 +60,8 @@ def main():
         run('-m', 'PyInstaller', '--noconfirm', '--clean', '--log-level', 'WARN',
             '--workpath', os.path.join('build', 'pyinstaller'), '--distpath', 'dist', 'display_hub.spec',
             env={**os.environ, 'FLET_CLIENT_DIR': client})
+        if os.path.exists(ANDROID_APP):
+            shutil.copy(ANDROID_APP, OUTPUT)
         print('[4/4] Упаковываю архив', flush=True)
         shutil.make_archive(OUTPUT + '-windows', 'zip', os.path.dirname(OUTPUT), os.path.basename(OUTPUT))
     finally:

@@ -47,10 +47,13 @@ def draw_bios_on_image(target_image):
     Returns:
         PIL.Image.Image: Измененный target_image.
     """
-    if target_image.size != DEFAULT_BIOS_RESOLUTION:
-        print(f"Предупреждение: Размер изображения {target_image.size} не равен {DEFAULT_BIOS_RESOLUTION}. Результат может быть некорректным.")
-        # Можно добавить обрезку или масштабирование, если нужно:
-        # target_image = target_image.crop((0, 0, SMALL_BIOS_RESOLUTION[0], SMALL_BIOS_RESOLUTION[1]))
+    # На большом экране рисуем в размере, близком к 320x240, и увеличиваем: крупные пиксели здесь к месту
+    scale = min(target_image.width / DEFAULT_BIOS_RESOLUTION[0], target_image.height / DEFAULT_BIOS_RESOLUTION[1])
+    if scale >= 1.5:
+        small = Image.new('RGB', (round(target_image.width / scale), round(target_image.height / scale)))
+        draw_bios_on_image(small)
+        target_image.paste(small.resize(target_image.size, Image.Resampling.NEAREST), (0, 0))
+        return target_image
 
     draw = ImageDraw.Draw(target_image)
     font = _load_font()

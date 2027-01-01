@@ -2,8 +2,8 @@
 """
 Управление пайплайнами для приложения: запуск, остановка, смена настроек на ходу.
 
-Дисплеи адресуются номером в списке pipelines из config.yaml. Приложение пока
-показывает только первый, но сам менеджер работает с любым количеством.
+Дисплеи адресуются номером в списке pipelines из config.yaml. Дисплеем может быть
+плата ESP32 или телефон на Android (type: "ANDROID").
 """
 import threading
 
@@ -15,10 +15,18 @@ from config_store import ConfigStore
 from event_log import EVENT_LOG
 from local_http import QuickHTTPServer
 from metrics import ALL_METRICS
+from phone_pipeline import PHONE_TYPE, PhonePipeline, is_phone, stream_size
+from phone_server import DEFAULT_PORT as DEFAULT_PHONE_PORT, PhoneServer
 from pipeline import StreamPipeline
 
 SOURCE_NAME = 'Сервер'
 DEFAULT_EXPORTER_PORT = 8000
+
+
+def create_pipeline(config, stop_event, phones):
+    if is_phone(config):
+        return PhonePipeline(config, stop_event, ALL_METRICS, phones)
+    return StreamPipeline(config, stop_event, ALL_METRICS)
 
 
 class PipelineManager:
@@ -28,6 +36,8 @@ class PipelineManager:
         self._lock = threading.RLock()
         self._exporter = None
         self.exporter_error = None
+        self._phones = None
+        self.phones_error = None
         self.global_settings = {}
         self.configs = []
         self.reload_config()
@@ -49,12 +59,19 @@ class PipelineManager:
 
     # --- Пайплайны ---
 
+    def start_all(self):
+        self.start_phones()
+        for index in range(len(self.configs)):
+            self.start(index)
+
     def start(self, index=0):
         with self._lock:
             if self.is_running(index):
                 return
             self.stop(index)
-            pipeline = StreamPipeline(self.configs[index], threading.Event(), ALL_METRICS)
+            if is_phone(self.configs[index]) and not self._phones:
+                return
+            pipeline = create_pipeline(self.configs[index], threading.Event(), self._phones)
             self._pipelines[index] = pipeline
             pipeline.start_pipeline_manager()
 
@@ -79,6 +96,12 @@ class PipelineManager:
         """Копия кадра, который сейчас на экране платы, или None."""
         pipeline = self._pipelines.get(index)
         return pipeline.get_preview() if pipeline else None
+
+    def display_size(self, index=0):
+        """Размер картинки; у телефона он меняется при повороте."""
+        pipeline = self._pipelines.get(index)
+        config = pipeline.config if pipeline else self.configs[index]
+        return config['target_width'], config['target_height']
 
     def update_display(self, values, index=0, window_handle=None):
         """
@@ -107,6 +130,55 @@ class PipelineManager:
                 self.start(index)
             else:
                 pipeline.reconfigure(self.configs[index])
+
+    # --- Телефоны ---
+
+    def start_phones(self):
+        port = self.global_settings.get('phone_port', DEFAULT_PHONE_PORT)
+        if self._phones or not port:
+            return
+        try:
+            self._phones = PhoneServer(port, self._is_known_phone)
+            self.phones_error = None
+        except OSError as error:
+            self.phones_error = f'Порт {port} занят'
+            EVENT_LOG.add('ERROR', SOURCE_NAME, f'Телефоны не смогут подключиться, порт {port} недоступен: {error}')
+
+    def _is_known_phone(self, identifier):
+        return any(config.get('phone_id') == identifier for config in self.configs)
+
+    def pending_phones(self):
+        return self._phones.pending() if self._phones else []
+
+    def approve_phone(self, connection):
+        """Разрешает телефон и добавляет его дисплеем. Возвращает номер дисплея."""
+        with self._lock:
+            if not self._is_known_phone(connection.id):
+                width, height = stream_size(connection.screen_size, 1280)
+                self._store.add_pipeline({
+                    'name': connection.name, 'type': PHONE_TYPE, 'phone_id': connection.id,
+                    'target_width': width, 'target_height': height,
+                    'image_source_mode': 'CPU_MONITOR', 'crop_alignment': 'center', 'target_fps': 20,
+                })
+                self.reload_config()
+            index = next(i for i, config in enumerate(self.configs) if config.get('phone_id') == connection.id)
+            self.start(index)
+            return index
+
+    def reject_phone(self, connection):
+        if self._phones:
+            self._phones.reject(connection.id)
+
+    def remove_phone(self, index):
+        """Забывает телефон: для нового подключения снова понадобится разрешение."""
+        with self._lock:
+            identifier = self.configs[index]['phone_id']
+            self._store.remove_pipeline(index)
+            self.stop(index)
+            self._pipelines = {i - (i > index): pipeline for i, pipeline in self._pipelines.items()}
+            if self._phones:
+                self._phones.reject(identifier)
+            self.reload_config()
 
     # --- Вкладка браузера ---
 
@@ -156,4 +228,7 @@ class PipelineManager:
         for index in list(self._pipelines):
             self.stop(index)
         self.stop_exporter()
+        if self._phones:
+            self._phones.close()
+            self._phones = None
         browser_capture.close_receivers()

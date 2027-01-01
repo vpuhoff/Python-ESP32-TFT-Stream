@@ -35,7 +35,8 @@ def process_configs(raw_config):
                 final_pipeline_conf[key] = value
 
         # Валидация обязательных полей (как раньше)
-        required_keys = ['name', 'esp32_port', 'target_width', 'target_height', 'image_source_mode']
+        required_keys = ['name', 'target_width', 'target_height', 'image_source_mode']
+        required_keys.append('phone_id' if final_pipeline_conf.get('type') == 'ANDROID' else 'esp32_port')
         pipeline_name_for_error = final_pipeline_conf.get('name', str(p_conf_override)) # Для сообщения об ошибке
         for key in required_keys:
             if key not in final_pipeline_conf:

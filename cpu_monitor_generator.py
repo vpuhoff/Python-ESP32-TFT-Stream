@@ -77,8 +77,10 @@ class CpuMonitorGenerator:
         self._cpu_name = cpu_name_override if cpu_name_override else self._fetch_cpu_name()
 
         # --- Загрузка шрифтов ---
-        self._font_title = self._load_font(font_size=TITLE_FONT_SIZE)
-        self._font_sub = self._load_font(font_size=SUBTITLE_FONT_SIZE)
+        # Отступы и шрифты рассчитаны на 320x240, на большом экране увеличиваются вместе с ним
+        self._scale = max(1.0, min(resolution[0] / 320, resolution[1] / 240))
+        self._font_title = self._load_font(font_size=round(TITLE_FONT_SIZE * self._scale))
+        self._font_sub = self._load_font(font_size=round(SUBTITLE_FONT_SIZE * self._scale))
 
         # --- Настройка потока ---
         self._lock = threading.Lock() # Блокировка для доступа к _cpu_usage_history
@@ -167,6 +169,8 @@ class CpuMonitorGenerator:
 
         draw = ImageDraw.Draw(target_image)
         width, height = self.resolution
+        scale = self._scale
+        line_width = max(1, round(scale))
 
         # --- Получаем копию данных для кадра ---
         with self._lock: # Блокировка на время копирования
@@ -177,12 +181,12 @@ class CpuMonitorGenerator:
         draw.rectangle([0, 0, width, height], fill=self._colors["background"])
 
         # 2. Заголовок
-        title_y = 15
-        draw.text((10, title_y), "ЦП", fill=self._colors["foreground"], font=self._font_title)
-        draw.text((70, title_y + 4), self._cpu_name, fill=self._colors["foreground"], font=self._font_sub)
+        title_y = round(15 * scale)
+        draw.text((10 * scale, title_y), "ЦП", fill=self._colors["foreground"], font=self._font_title)
+        draw.text((70 * scale, title_y + 4 * scale), self._cpu_name, fill=self._colors["foreground"], font=self._font_sub)
 
         # 3. Подзаголовок
-        subtitle_y = title_y + 5
+        subtitle_y = title_y + round(5 * scale)
         # subtitle_y = title_y + TITLE_FONT_SIZE + 10
         # subtitle_text_left = f"% использования более {self._graph_points} секунд"
         # subtitle_text_right = "100%"
@@ -192,13 +196,13 @@ class CpuMonitorGenerator:
         # draw.text((width - right_text_width - 10, subtitle_y), subtitle_text_right, fill=self._colors["foreground"], font=self._font_sub)
 
         # 4. Сетка графиков
-        grid_area_y_start = subtitle_y + SUBTITLE_FONT_SIZE + 15
-        grid_area_height = height - grid_area_y_start - 10
-        grid_area_width = width - 20
+        grid_area_y_start = subtitle_y + round((SUBTITLE_FONT_SIZE + 15) * scale)
+        grid_area_height = height - grid_area_y_start - round(10 * scale)
+        grid_area_width = width - round(20 * scale)
         cell_width = grid_area_width // self._grid_cols
         cell_height = grid_area_height // self._grid_rows
-        padding_x = 5
-        padding_y = 5
+        padding_x = round(5 * scale)
+        padding_y = round(5 * scale)
 
         num_graphs_available = len(current_history_copy)
         num_graphs_to_draw = min(num_graphs_available, self._grid_rows * self._grid_cols)
@@ -208,7 +212,7 @@ class CpuMonitorGenerator:
             for c in range(self._grid_cols):
                 if graph_index >= num_graphs_to_draw: break
 
-                cell_x = 10 + c * cell_width
+                cell_x = round(10 * scale) + c * cell_width
                 cell_y = grid_area_y_start + r * cell_height
                 cell_inner_x = cell_x + padding_x
                 cell_inner_y = cell_y + padding_y
@@ -238,7 +242,7 @@ class CpuMonitorGenerator:
                         points_to_draw.append((point_x, point_y))
 
                     if points_to_draw:
-                        draw.line(points_to_draw, fill=self._colors["graph_line"], width=1)
+                        draw.line(points_to_draw, fill=self._colors["graph_line"], width=line_width)
 
                 graph_index += 1
             if graph_index >= num_graphs_to_draw: break

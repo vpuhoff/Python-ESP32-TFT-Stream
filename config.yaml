@@ -1,6 +1,6 @@
 # Глобальные настройки сервера
 global_settings:
-  prometheus_exporter_port: 8000 # Порт для метрик самого сервера
+  prometheus_exporter_port: 0 # Порт для метрик самого сервера
 
 # Настройки по умолчанию для всех пайплайнов
 # Эти значения будут использоваться, если они не переопределены в конкретном пайплайне
@@ -87,7 +87,13 @@ pipelines:
     esp32_port: 8888
     target_width: 320  # Стандартное разрешение для многих TFT
     target_height: 240
-    image_source_mode: "WINDOW_CAPTURE"
+    image_source_mode: "PROMETHEUS_MONITOR"
+    max_dirty_rect_threshold: 50
+    gamma: 0.8
+    target_fps: 15.0
+    capture_region: {left: 2, top: 2, width: 320, height: 240}
+    crop_alignment: "center"
+    window_process: "chrome.exe"
     window_title: "Картинка в картинке"
     #window_class: "Intermediate D3D Window"
 

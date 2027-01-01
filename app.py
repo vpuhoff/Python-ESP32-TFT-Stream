@@ -1,5 +1,5 @@
 # app.py
-"""Display Hub: приложение для управления трансляцией на дисплей ESP32."""
+"""Display Hub: приложение для управления трансляцией на дисплеи ESP32 и телефоны."""
 import asyncio
 import multiprocessing
 import os
@@ -14,6 +14,7 @@ import flet as ft
 from event_log import EVENT_LOG
 from pipeline_manager import PipelineManager
 from ui.components import BACKGROUND, BORDER, ERROR, build_theme
+from ui.display_bar import DisplayBar, PhoneRequests
 from ui.display_page import DisplayPage
 from ui.log_page import LogPage
 from ui.settings_page import SettingsPage
@@ -27,9 +28,13 @@ class DisplayHub:
         self.manager = manager
         self.display_page = DisplayPage(manager)
         self.log_page = LogPage()
-        self.settings_page = SettingsPage(manager, on_saved=self.display_page.load)
+        self.settings_page = SettingsPage(manager, on_saved=self._settings_saved,
+                                          on_removed=lambda: self.select_display(0))
+        self.requests = PhoneRequests(manager, on_approved=self._phone_approved)
+        self.display_bar = DisplayBar(manager, on_select=self.select_display)
         self.pages = [self.display_page, self.log_page, self.settings_page]
         self.current = 0
+        self._closing = False
 
         self.rail = ft.NavigationRail(
             selected_index=0, label_type=ft.NavigationRailLabelType.ALL, bgcolor=BACKGROUND, min_width=92,
@@ -41,7 +46,9 @@ class DisplayHub:
                 ft.NavigationRailDestination(icon=ft.Icons.TUNE, label='Настройки'),
             ],
             on_change=self._navigate)
-        self.body = ft.Container(self.pages[0], expand=True, padding=24)
+        self.body = ft.Container(self.pages[0], expand=True)
+        self.content = ft.Container(ft.Column([self.requests, self.display_bar, self.body], spacing=18),
+                                    expand=True, padding=24)
 
     def build(self):
         page = self.page
@@ -55,7 +62,7 @@ class DisplayHub:
         page.window.icon = os.path.join(app_paths.ASSETS_DIR, 'icon.ico')
         page.window.prevent_close = True
         page.window.on_event = self._window_event
-        page.add(ft.Row([self.rail, ft.VerticalDivider(width=1, color=BORDER), self.body], spacing=0, expand=True,
+        page.add(ft.Row([self.rail, ft.VerticalDivider(width=1, color=BORDER), self.content], spacing=0, expand=True,
                         vertical_alignment=ft.CrossAxisAlignment.STRETCH))
         page.run_task(self._refresh_loop)
 
@@ -64,15 +71,33 @@ class DisplayHub:
         if self.pages[index] is self.settings_page:
             self.settings_page.load()
         self.body.content = self.pages[index]
+        self.display_bar.visible = self.pages[index] is not self.log_page
         self.page.update()
+
+    def select_display(self, index):
+        self.display_page.index = self.settings_page.index = self.display_bar.index = index
+        self.display_page.load()
+        self.settings_page.load()
+        self.display_bar.rebuild()
+        self.page.update()
+
+    def _settings_saved(self):
+        self.display_page.load()
+        self.display_bar.rebuild()
+
+    def _phone_approved(self, index):
+        self.select_display(index)
+        self.show(0)
 
     def _navigate(self, _):
         self.show(self.rail.selected_index)
 
     async def _refresh_loop(self):
         last_error = None
-        while True:
+        while not self._closing:
             try:
+                self.requests.refresh()
+                self.display_bar.refresh()
                 await self.pages[self.current].refresh()
                 last_error = None
             except Exception as error:  # сбой обновления не должен останавливать интерфейс
@@ -83,6 +108,7 @@ class DisplayHub:
 
     async def _window_event(self, event):
         if event.type == ft.WindowEventType.CLOSE:
+            self._closing = True
             await asyncio.to_thread(self.manager.shutdown)
             await self.page.window.destroy()
 
@@ -105,7 +131,7 @@ def main(page):
     hub.build()
     EVENT_LOG.add('INFO', 'Приложение', 'Display Hub запущен')
     page.run_thread(manager.start_exporter)
-    page.run_thread(manager.start)
+    page.run_thread(manager.start_all)
     return hub
 
 

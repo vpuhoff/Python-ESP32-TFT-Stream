@@ -1,6 +1,6 @@
 # ESP32-C3 Real-time Screen/Data Streaming Client/Server
 
-Turns a small TFT display on an ESP32-C3 into a wireless second screen for a PC. The Python server captures a program window or a screen region, or draws a dashboard (Prometheus metrics, CPU load), and streams only the changed parts of the picture over Wi-Fi. The Arduino sketch receives and draws them.
+Turns a small TFT display on an ESP32-C3 or an old Android phone into a wireless second screen for a PC. The Python server captures a program window or a screen region, or draws a dashboard (Prometheus metrics, CPU load), and streams it over Wi-Fi. The board gets only the changed parts of the picture, phones get compressed frames.
 
 ![Display Hub: live preview, connection status and image source](docs/images/app-display.png)
 
@@ -9,6 +9,7 @@ Turns a small TFT display on an ESP32-C3 into a wireless second screen for a PC.
 ## Features
 
 * **Desktop app (Display Hub, in Russian):** live preview of the display, connection status, image source, event log and settings. Changes apply without restarting the server.
+* **Android phones as displays**, Android 7 and newer. The phone finds the PC by itself and works alongside the board, each with its own picture.
 * **Image sources:**
     * the window of a chosen program, picked from a list of open windows;
     * a Chrome tab, even when it is in the background or covered by other windows;
@@ -19,7 +20,7 @@ Turns a small TFT display on an ESP32-C3 into a wireless second screen for a PC.
 * **Fast transfer over UDP** with recovery of lost packets: about 9 full-screen updates per second on ESP32-C3 versus about 2 over TCP, whose receive window is only 5760 bytes. TCP carries acknowledgements and is the automatic fallback for firmware without UDP support.
 * **Differential updates** with an adaptive threshold that balances colour accuracy and frame rate.
 * **Accurate colour:** gamma and white balance correction, and ordered dithering to RGB565.
-* **Automatic reconnection** of the board.
+* **Automatic reconnection** of the board and phones.
 * **Prometheus exporter** with the server's own performance metrics, and a Grafana dashboard for them (`grafana-dashboard.json`).
 
 ## Screenshots
@@ -28,11 +29,19 @@ The metrics dashboard as it is sent to the 320x240 display (enlarged twice):
 
 ![Metrics dashboard](docs/images/display-metrics.png)
 
+An Android phone as a second display next to the board:
+
+| In the app | On the phone |
+|---|---|
+| ![Phone in Display Hub](docs/images/app-phone.png) | ![Metrics on the phone](docs/images/phone-metrics.png) |
+
 | Window picker | Settings | Event log |
 |---|---|---|
 | ![Window picker](docs/images/app-window-picker.png) | ![Settings](docs/images/app-settings.png) | ![Event log](docs/images/app-log.png) |
 
 ## Hardware Requirements
+
+You need a PC and a display: a board, a phone or both. For a phone: Android 7 or newer, in the same network as the PC.
 
 * **ESP32-C3 development board**, for example ESP32-C3-DevKitM-1, Seeed Studio XIAO ESP32C3 or Lolin C3 Mini.
 * **SPI TFT display** supported by [TFT_eSPI](https://github.com/Bodmer/TFT_eSPI). The project is configured for an ST7789 panel, 320x240.
@@ -73,6 +82,20 @@ With pipenv, use `pipenv install` and start programs with `pipenv run python ...
 4.  In `esp32.ino` set `server_ip` to the address of the PC. A static address is recommended. The app shows the PC's addresses while it waits for the board. `server_port` must match the port in the app settings (8888 by default).
 5.  Select your board, then compile and upload. The Arduino IDE requires the sketch folder to have the same name as the sketch, so it may offer to move `esp32.ino` into an `esp32` folder: copy `tft_setup.h` and `secrets.h` there too.
 
+### 3. Android phone
+
+Build the app (JDK 17 or newer and the Android SDK are needed, Gradle is not):
+
+```bash
+python android/build.py PATH_TO_ANDROID_SDK
+```
+
+Required SDK components: `platforms;android-24`, `platforms;android-35` and `build-tools` 34 or newer. The path can be omitted if `ANDROID_HOME` is set.
+
+Copy `dist/DisplayHub.apk` to the phone and open it there; Android asks to allow installing apps from this source. With USB debugging turned on, `adb install -r dist/DisplayHub.apk` does the same.
+
+The first build creates the signing key `android/signing.p12`, which is ignored by git. Keep it: an update installs over the old version only if it is signed with the same key.
+
 ## Usage
 
 ### Desktop app
@@ -88,7 +111,19 @@ On the first start Flet downloads its desktop client, so an internet connection 
 * **Журнал (Log)** lists connections, settings changes and errors.
 * **Настройки (Settings)** holds the port, screen size, UDP, gamma, frame rate, colour threshold and metrics port.
 
-Changes are saved to `config.yaml`; comments in the file are kept. The app manages the first display from `pipelines`.
+Changes are saved to `config.yaml`; comments in the file are kept. With several displays, choose one at the top of the window.
+
+To use an Android phone as a display:
+
+1.  Connect the phone to the same network as the PC and open Display Hub on it.
+2.  The app on the PC shows a request with a four-digit code. If the phone shows the same code, press **Разрешить** (allow).
+3.  Choose the image source for the phone. The picture follows the phone's rotation, even if auto-rotate is off in Android.
+
+* Tap the picture on the phone to connect to another computer. If the PC is not found, enter its address there.
+* Sharpness, JPEG quality and frame rate are in the settings. Lower them if the phone is old or Wi-Fi is weak.
+* **Забыть телефон** (forget the phone) in the settings takes the permission back.
+* The connection is not encrypted, so use it only in a network you trust.
+* The screen stays on while there is a picture and for 10 minutes after it is gone.
 
 To show a Chrome tab:
 
@@ -115,7 +150,7 @@ To run without a window, or to serve several displays:
 python server.py
 ```
 
-Do not run it together with the app: they use the same ports. For a Chrome tab, open `http://localhost:8890/` in Chrome yourself.
+Do not run it together with the app: they use the same ports. Phones work here too once they have been allowed in the app. For a Chrome tab, open `http://localhost:8890/` in Chrome yourself.
 
 ### Windows build
 
@@ -125,6 +160,7 @@ python build.py
 
 This makes a version that runs without Python or an internet connection: the folder `dist/DisplayHub` and the archive `dist/DisplayHub-windows.zip`. Python 3.12 is needed for the build itself; dependencies are installed into a separate environment in `build/venv`.
 
+* If `dist/DisplayHub.apk` was built before, it is included too.
 * `DisplayHub.exe` is the desktop app, `DisplayHubServer.exe` is the console server. Keep them together with the `_internal` folder.
 * `config.yaml` appears next to them on the first start, copied from the project's `config.yaml` as it was during the build. Put the program in a folder where it can write. Rebuilding keeps this file in `dist/DisplayHub`.
 * The programs are not signed, so Windows SmartScreen may warn about them on another PC.
@@ -151,6 +187,9 @@ Everything is stored in `config.yaml`. Another file can be given in the `APP_CON
 | `target_fps` | Frame rate the adaptive threshold aims for |
 | `min_dirty_rect_threshold`, `max_dirty_rect_threshold` | Limits of the threshold: higher is smoother, lower is more accurate |
 | `udp_enabled`, `udp_max_rate_kbps` | UDP transfer and its speed limit, KB/s |
+| `type`, `phone_id` | `ANDROID` and the phone's identifier; the app adds them when a phone is allowed |
+| `phone_max_side`, `jpeg_quality` | Phones: longest side of the picture (1280 by default) and JPEG quality (85) |
+| `phone_port` | TCP port for phones, in `global_settings`; 8887 by default, 0 turns phones off |
 | `prometheus_exporter_port` | Port of the server's own metrics, in `global_settings`; 0 turns them off |
 
 ### Metrics dashboard
@@ -178,6 +217,8 @@ prometheus_grid_layout:
 4.  Frames go to UDP port 8889 on the board. After each frame the board reports missing packets over TCP, and the server resends those areas with the next frame. The protocol is described in `udp_transport.py`.
 5.  The board draws every packet at once with `TFT_eSPI.pushImage()` and reconnects if the connection is lost.
 
+Phones find the PC with a broadcast to UDP port 8886 and connect to TCP port 8887. The phone reports its screen size, and the server sends JPEG frames of matching proportions, never more than two ahead of what the phone has shown. When the picture stops changing, it is sent once more in higher quality. The protocol is described in `phone_server.py`.
+
 | File | Purpose |
 |---|---|
 | `app.py`, `ui/` | Desktop app |
@@ -190,6 +231,8 @@ prometheus_grid_layout:
 | `local_http.py` | HTTP server for that page and the metrics |
 | `prometheus_monitor_generator.py`, `graphics_engine.py` | Metrics dashboard: data and drawing |
 | `cpu_monitor_generator.py`, `bios_drawer.py` | CPU monitor and BIOS screen |
+| `phone_server.py`, `phone_pipeline.py` | Phones: discovery, permission and sending frames |
+| `android/` | Android app and its build script |
 | `udp_transport.py` | UDP transfer with recovery of lost packets |
 | `metrics.py` | The server's own Prometheus metrics |
 | `app_paths.py` | Where files are when run from source and from the Windows build |
@@ -199,6 +242,7 @@ prometheus_grid_layout:
 ## Troubleshooting
 
 * **The board does not connect:** check `server_ip` in `esp32.ino`, the port, the PC firewall and that the Wi-Fi network is 2.4 GHz.
+* **The phone does not find the PC:** allow Display Hub through the Windows firewall for private networks (TCP 8887, UDP 8886) and check that the router does not isolate Wi-Fi clients, as guest networks do. If only the search fails, enter the PC's address on the phone.
 * **"Порт ... занят" (port in use):** another copy of the app or `server.py` is running.
 * **The display is blank or shows garbage:** check the driver and pins in `tft_setup.h` and the wiring. If it is unstable, lower `SPI_FREQUENCY`.
 * **Red and blue are swapped:** change `TFT_RGB_ORDER` in `tft_setup.h`.
@@ -212,7 +256,8 @@ prometheus_grid_layout:
 
 ## Ideas for Improvement
 
-* Several displays in the app; the server already supports them.
+* Touch control from the phone.
+* Video compression (H.264) for phones.
 * Capture of program windows covered by other windows; Chrome tabs already work this way.
 * Simple lossless compression, such as run-length encoding.
 

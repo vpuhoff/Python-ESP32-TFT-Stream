@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="searching">Ищем компьютер</string>
+    <string name="searching_note">Откройте Display Hub на компьютере. Телефон и компьютер должны быть в одной сети.</string>
+    <string name="connecting">Подключаемся к %1$s</string>
+    <string name="connecting_note">Проверьте, что Display Hub на компьютере запущен, а адрес верный.</string>
+    <string name="pending">Разрешите телефон на %1$s</string>
+    <string name="pending_note">В Display Hub на компьютере появился запрос. Сверьте код и нажмите «Разрешить».</string>
+    <string name="waiting">Картинки пока нет</string>
+    <string name="waiting_note">Телефон подключён к %1$s. Проверьте источник и запустите этот дисплей в Display Hub.</string>
+    <string name="stopped">Дисплей остановлен</string>
+    <string name="stopped_note">Запустите его в Display Hub на %1$s, и картинка вернётся.</string>
+    <string name="rejected">Доступ не разрешён</string>
+    <string name="rejected_note">На %1$s этот телефон отклонили или удалили. Чтобы попросить снова, откройте приложение заново.</string>
+    <string name="outdated">Нужно обновление</string>
+    <string name="outdated_note">Версии Display Hub на телефоне и на компьютере не подходят друг другу. Обновите обе.</string>
+    <string name="enter_address">Ввести адрес компьютера</string>
+    <string name="other_computer">Другой компьютер</string>
+    <string name="address_title">Адрес компьютера</string>
+    <string name="address_note">Нужен, только если компьютер не находится сам. Адрес показан в Display Hub.</string>
+    <string name="address_error">Пример: 192.168.1.10</string>
+    <string name="connect">Подключиться</string>
+    <string name="search_automatically">Найти автоматически</string>
+</resources>

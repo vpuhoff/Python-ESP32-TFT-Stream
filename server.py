@@ -7,8 +7,9 @@ from prometheus_client import start_http_server
 # Импорт новых модулей
 from app_paths import config_path
 from config_loader import get_app_config
-from pipeline import StreamPipeline # Импортируем класс StreamPipeline
-from metrics import ALL_METRICS     # Импортируем словарь с объектами метрик
+from phone_pipeline import is_phone
+from phone_server import DEFAULT_PORT as DEFAULT_PHONE_PORT, PhoneServer
+from pipeline_manager import create_pipeline
 
 # Глобальное событие для корректной остановки всех пайплайнов
 global_server_stop_event = threading.Event()
@@ -69,6 +70,16 @@ def main():
         print("[INFO] Экспортер метрик Prometheus для сервера не запущен (порт не указан или 0).")
 
 
+    phones = None
+    known_phones = {conf['phone_id'] for conf in pipeline_configurations if is_phone(conf)}
+    if known_phones: # Новые телефоны разрешает приложение, здесь работают уже добавленные
+        phone_port = global_settings.get('phone_port', DEFAULT_PHONE_PORT)
+        try:
+            phones = PhoneServer(phone_port, known_phones.__contains__)
+        except OSError as e:
+            print(f"[!] Порт {phone_port} для телефонов недоступен: {e}")
+            pipeline_configurations = [conf for conf in pipeline_configurations if not is_phone(conf)]
+
     active_pipelines = [] # Список для хранения активных экземпляров StreamPipeline
 
     for p_conf_dict in pipeline_configurations:
@@ -76,10 +87,10 @@ def main():
         try:
             print(f"[*] Инициализация пайплайна: '{pipeline_name}'...")
             # Передаем конфигурацию пайплайна, глобальное событие остановки и объекты метрик
-            pipeline_instance = StreamPipeline(p_conf_dict, global_server_stop_event, ALL_METRICS)
+            pipeline_instance = create_pipeline(p_conf_dict, global_server_stop_event, phones)
             pipeline_instance.start_pipeline_manager() # Запускает _listening_loop в отдельном потоке
             active_pipelines.append(pipeline_instance)
-            print(f"[*] Пайплайн '{pipeline_name}' успешно запущен и слушает порт {p_conf_dict['esp32_port']}.")
+            print(f"[*] Пайплайн '{pipeline_name}' успешно запущен, " + ("ждём телефон." if is_phone(p_conf_dict) else f"порт {p_conf_dict['esp32_port']}."))
         except Exception as e:
             # Логируем ошибку, но не останавливаем весь сервер, если один пайплайн не запустился
             print(f"КРИТИЧЕСКАЯ ОШИБКА при создании или запуске пайплайна '{pipeline_name}': {e}")

@@ -29,7 +29,7 @@ class LogPage(ft.Column):
         self._empty = ft.Container(ft.Text('Пока ничего не произошло', color=MUTED),
                                    alignment=ft.Alignment.CENTER, padding=40)
         super().__init__([
-            heading('Журнал', 'Подключения платы, смена настроек и ошибки'),
+            heading('Журнал', 'Подключения, смена настроек и ошибки'),
             ft.Row([self._filter, self._auto_scroll, self._count,
                     ft.TextButton('Очистить', icon=ft.Icons.DELETE_SWEEP, on_click=self._clear)],
                    spacing=20, run_spacing=10, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
@@ -59,6 +59,7 @@ class LogPage(ft.Column):
             ft.Container(ft.Text(label, size=11, color=color, weight=ft.FontWeight.W_600), width=84,
                          alignment=ft.Alignment.CENTER, padding=ft.Padding.symmetric(vertical=3),
                          bgcolor=ft.Colors.with_opacity(0.14, color), border_radius=6),
+            ft.Text(entry.source, size=12, color=MUTED, width=130, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
             ft.Text(entry.message, size=13, expand=True, selectable=True),
         ], spacing=14, vertical_alignment=ft.CrossAxisAlignment.START),
             padding=ft.Padding.symmetric(horizontal=16, vertical=7))
