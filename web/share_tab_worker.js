@@ -3,6 +3,7 @@
 'use strict';
 
 const PING_INTERVAL = 1000;
+const MAX_UPLOADS = 3;
 const canvas = new OffscreenCanvas(1, 1);
 const context = canvas.getContext('2d', { alpha: false, willReadFrequently: true });
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -13,6 +14,9 @@ let latest = null;      // последний ещё не отправленны
 let pixels = null;      // последний отправленный, на случай перезапуска приложения
 let state = { active: true, needFrame: true, width: 320, height: 240, interval: 50 };
 let online = null;
+let uploads = 0;        // кадры в пути
+let sequence = 0;
+let failed = false;
 
 function report(type) {
   if (type !== online) {
@@ -21,11 +25,12 @@ function report(type) {
   }
 }
 
-async function send(path, frame) {
+async function send(path, frame, number) {
   const headers = { 'X-Session': session, 'Content-Type': 'application/octet-stream' };
   if (frame) {
     headers['X-Width'] = frame.width;
     headers['X-Height'] = frame.height;
+    headers['X-Sequence'] = number;
   }
   let response;
   try {
@@ -75,29 +80,56 @@ async function readFrames(readable) {
   running = false;
 }
 
+// Кадр без сжатия Chrome передаёт дольше, чем длится его показ, поэтому следующий не ждёт ответа
+function upload() {
+  uploads += 1;
+  send('/frame', pixels, sequence++)
+    .then((ok) => { failed ||= !ok; })
+    .finally(() => { uploads -= 1; });
+}
+
 async function sendFrames() {
   let lastContact = 0;
+  let nextFrame = performance.now();
   await send('/start');
   while (running) {
-    const started = performance.now();
-    let sent = null;
-    if (latest && (state.active || state.needFrame)) {
+    const now = performance.now();
+    if (failed) {
+      failed = false;
+      await sleep(PING_INTERVAL);
+      continue;
+    }
+    if (latest && uploads < MAX_UPLOADS && (state.active || state.needFrame)) {
       const frame = latest;
       latest = null;
       pixels = shrink(frame);
       frame.close();
-      sent = await send('/frame', pixels);
-    } else if (pixels && state.needFrame) {
-      sent = await send('/frame', pixels);
-    } else if (started - lastContact >= PING_INTERVAL) {
-      sent = await send('/ping');
+      upload();
+    } else if (pixels && state.needFrame && !uploads) {
+      upload();
+    } else {
+      if (!uploads && now - lastContact >= PING_INTERVAL) {
+        lastContact = now;
+        failed = !await send('/ping');
+      } else {
+        await sleep(state.active ? 5 : 50);  // новый кадр берём сразу, как появится
+      }
+      continue;
     }
-    if (sent !== null) lastContact = started;
-    const pause = sent === false ? PING_INTERVAL : state.interval;
-    await sleep(Math.max(5, pause - (performance.now() - started)));
+    lastContact = now;
+    // Общая шкала времени: опоздания таймера не копятся и не снижают частоту
+    nextFrame = Math.max(nextFrame + state.interval, now - state.interval);
+    await sleep(Math.max(0, nextFrame - performance.now()));
   }
   latest?.close();
   latest = null;
+}
+
+async function stop() {
+  running = false;
+  while (uploads) await sleep(5);  // запоздавший кадр начал бы передачу заново
+  await send('/stop');
+  postMessage({ type: 'stopped' });
 }
 
 onmessage = ({ data }) => {
@@ -106,7 +138,6 @@ onmessage = ({ data }) => {
     readFrames(data.readable).catch(() => { running = false; });
     sendFrames();
   } else if (data.type === 'stop') {
-    running = false;
-    send('/stop').finally(() => postMessage({ type: 'stopped' }));
+    stop();
   }
 };

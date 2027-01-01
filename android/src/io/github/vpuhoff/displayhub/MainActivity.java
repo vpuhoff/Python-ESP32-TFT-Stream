@@ -37,7 +37,8 @@ public final class MainActivity extends Activity {
 
     private SharedPreferences preferences;
     private WifiManager.WifiLock wifiLock;
-    private FrameView frames;
+    private VideoView video;
+    private FrameView frames;  // поверх видео
     private View panel;
     private View menu;
     private TextView title;
@@ -57,6 +58,8 @@ public final class MainActivity extends Activity {
         setContentView(R.layout.main);
         frames = new FrameView(this, this::screenSizeChanged);
         ((FrameLayout) findViewById(R.id.root)).addView(frames, 0);
+        video = new VideoView(this);
+        ((FrameLayout) findViewById(R.id.root)).addView(video, 0);
         panel = findViewById(R.id.panel);
         menu = findViewById(R.id.menu);
         title = (TextView) findViewById(R.id.title);
@@ -128,6 +131,23 @@ public final class MainActivity extends Activity {
         final HubConnection[] current = new HubConnection[1];
         current[0] = new HubConnection(key(), deviceName(), preferences.getString(PREF_ADDRESS, ""), width, height,
                 new HubConnection.Listener() {
+                    private final VideoView.Listener videoListener = new VideoView.Listener() {
+                        @Override
+                        public void onShown() {
+                            current[0].frameShown();
+                        }
+
+                        @Override
+                        public void onPicture() {
+                            frames.clear();
+                        }
+
+                        @Override
+                        public void onFailed(String reason) {
+                            current[0].videoFailed(reason);
+                        }
+                    };
+
                     @Override
                     public void onSearching() {
                         post(MainActivity.this::showSearching);
@@ -135,12 +155,25 @@ public final class MainActivity extends Activity {
 
                     @Override
                     public void onStatus(String status, String computer) {
+                        if (!"streaming".equals(status)) {
+                            video.stop();
+                        }
                         post(() -> showStatus(status, computer));
                     }
 
                     @Override
                     public void onFrame(byte[] jpeg, int length) {
                         frames.show(jpeg, length, current[0]::frameShown);
+                    }
+
+                    @Override
+                    public void onVideoStart(int width, int height) {
+                        video.start(width, height, videoListener);
+                    }
+
+                    @Override
+                    public void onVideoFrame(byte[] data, int length) {
+                        video.show(data, length, videoListener);
                     }
 
                     private void post(Runnable action) {
@@ -160,6 +193,7 @@ public final class MainActivity extends Activity {
             connection.stop();
             connection = null;
         }
+        video.stop();
         setStreaming(false);
     }
 

@@ -4,6 +4,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.view.View;
@@ -58,6 +59,9 @@ final class FrameView extends View {
     void clear() {
         Runnable skipped;
         synchronized (this) {
+            if (pending == null && shown == null) {
+                return;
+            }
             skipped = pendingShown;
             free.clear();
             pending = null;
@@ -114,6 +118,7 @@ final class FrameView extends View {
             bitmap = shown;
         }
         if (bitmap != null) {
+            canvas.drawColor(Color.BLACK);  // под нами может быть видео
             float scale = Math.min((float) getWidth() / bitmap.getWidth(), (float) getHeight() / bitmap.getHeight());
             float left = (getWidth() - bitmap.getWidth() * scale) / 2;
             float top = (getHeight() - bitmap.getHeight() * scale) / 2;

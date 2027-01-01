@@ -1,5 +1,10 @@
 # phone_pipeline.py
-"""Дисплей на телефоне: те же источники, что у платы, но кадры уходят в JPEG."""
+"""
+Дисплей на телефоне: те же источники, что у платы, но кадры уходят в H.264 или JPEG.
+
+H.264 передаёт только изменения, поэтому движение идёт плавнее. Графики меняются редко,
+и для них остаётся JPEG: в нём чётче мелкий цветной текст.
+"""
 import dataclasses
 import io
 import queue
@@ -8,12 +13,18 @@ import time
 
 from phone_server import STATUS_STOPPED, STATUS_STREAMING
 from pipeline import StreamPipeline
+from video_encoder import H264Encoder, is_available as video_available
 from window_capture import fit_image
 
 PHONE_TYPE = 'ANDROID'
 DEFAULT_MAX_SIDE = 1280
 DEFAULT_QUALITY = 85
 MAX_IN_FLIGHT = 2        # больше кадров в пути дают задержку, меньше - простой
+MAX_VIDEO_IN_FLIGHT = 4  # кадры видео маленькие, и ждать ответа на каждый дольше, чем передавать
+VIDEO_SOURCES = ('BROWSER_TAB', 'WINDOW_CAPTURE', 'SCREEN_CAPTURE')
+FLUSH_DELAY = 0.1        # некоторые декодеры держат последний кадр, пока не придёт следующий:
+MAX_FLUSH_FRAMES = 8     # когда картинка замерла, проталкиваем его повторами по сотне байт
+VIDEO_TIMEOUT = 4.0      # телефон на связи, но столько времени ничего не показал: декодер завис
 SHARP_QUALITY = 95
 SHARP_DELAY = 0.4        # когда картинка замерла, один раз досылаем её без заметных артефактов
 
@@ -33,11 +44,12 @@ class PhonePipeline(StreamPipeline):
         super().__init__(config, stop_event, metrics)
         self._phones = phones
         self._connection = None
+        self._video = False
         self._channel_table = self._build_channel_table()
 
     def get_status(self):
         status = super().get_status()
-        return dataclasses.replace(status, protocol='JPEG') if status.protocol else status
+        return dataclasses.replace(status, protocol='H.264' if self._video else 'JPEG') if status.protocol else status
 
     def _apply_pending_config(self):
         super()._apply_pending_config()
@@ -80,6 +92,9 @@ class PhonePipeline(StreamPipeline):
         self.config = {**self.config, 'target_width': width, 'target_height': height,
                        'generator_target_interval_sec': 1.0 / target_fps}
         self._connection = connection
+        video = connection.video
+        self._video = (video and video_available() and self.config['image_source_mode'] in VIDEO_SOURCES
+                       and str(self.config.get('phone_codec', 'auto')).lower() != 'jpeg')
         self.pipeline_internal_stop_event.clear()
         if self._pending_config is not None:
             return
@@ -89,7 +104,7 @@ class PhonePipeline(StreamPipeline):
                 self.pipeline_internal_stop_event.wait(2.0)
                 return
             self._error = None
-            self._log(f'Телефон {connection.address} подключён, кадр {width}x{height}.')
+            self._log(f'Телефон {connection.address} подключён, кадр {width}x{height}, {"H.264" if self._video else "JPEG"}.')
             self._client_address = connection.address
             self.metrics['reconnections_total'].labels(pipeline_name=self.name).inc()
             connection.send_status(STATUS_STREAMING)
@@ -98,7 +113,8 @@ class PhonePipeline(StreamPipeline):
             self._generator_thread.start()
             self._consumer_thread.start()
             while (self._consumer_thread.is_alive() and not self.global_server_stop_event.is_set()
-                   and not connection.closed and connection.screen_size == screen_size):
+                   and not connection.closed and connection.screen_size == screen_size
+                   and connection.video == video):
                 self._consumer_thread.join(timeout=0.1)
         finally:
             self._cleanup_active_session()
@@ -117,13 +133,30 @@ class PhonePipeline(StreamPipeline):
         size = self.config['target_width'], self.config['target_height']
         alignment = self.config.get('crop_alignment', 'center')
         quality = min(95, max(30, self.config.get('jpeg_quality', DEFAULT_QUALITY)))
+        encoder = None
+        if self._video:
+            try:
+                encoder = H264Encoder(size, quality, max(1.0, self.config.get('target_fps', 20.0)))
+                self._connection.start_video(size)
+            except OSError:
+                return
+            except Exception as error:
+                self._connection.drop_video(f'кодер H.264 не запустился ({error})')
+                return
         shown = None            # пиксели кадра, который сейчас на телефоне
         sharp = True
         changed_at = 0.0
+        repeats = 0             # сколько раз повторили замерший кадр видео
+        blocked_since = None
         stopped = (self.pipeline_internal_stop_event, self.global_server_stop_event)
         while not any(event.is_set() for event in stopped) and not self._connection.closed:
-            if not self._connection.wait_until_shown(MAX_IN_FLIGHT, 0.2):
+            if not self._connection.wait_until_shown(MAX_VIDEO_IN_FLIGHT if encoder else MAX_IN_FLIGHT, 0.2):
+                blocked_since = blocked_since or time.perf_counter()
+                if encoder and time.perf_counter() - blocked_since > VIDEO_TIMEOUT:
+                    self._connection.drop_video('видео не показывается')
+                    break
                 continue
+            blocked_since = None
             try:
                 frame = self._latest_frame(0.1)
             except queue.Empty:
@@ -134,10 +167,16 @@ class PhonePipeline(StreamPipeline):
                 pixels = frame.tobytes()
                 now = time.perf_counter()
                 if pixels != shown:
-                    sharp, changed_at = quality >= SHARP_QUALITY, now
-                    self._send_image(frame, quality, now)
+                    sharp, changed_at = encoder is None and quality >= SHARP_QUALITY, now
+                    self._send_image(frame, quality, now, encoder)
                     shown = pixels
-                elif not sharp and now - changed_at >= SHARP_DELAY:
+                    repeats = 0
+                elif (encoder and not sharp and now - changed_at >= FLUSH_DELAY and repeats < MAX_FLUSH_FRAMES
+                      and not self._connection.settled(repeats, 0)):
+                    repeats += 1
+                    self._connection.send_frame(encoder.encode(self._adjust_colors(frame)), video=True)
+                elif (not sharp and now - changed_at >= SHARP_DELAY
+                      and self._connection.settled(repeats, 0.1)):  # иначе поверх ляжет запоздавший кадр видео
                     sharp = True
                     self._send_image(frame, SHARP_QUALITY, now)
                 self.metrics['frames_processed_total'].labels(pipeline_name=self.name).inc()
@@ -148,12 +187,18 @@ class PhonePipeline(StreamPipeline):
                 self._log(f'Ошибка отправки кадра: {error}', 'ERROR')
                 break
 
-    def _send_image(self, frame, quality, started):
-        image = frame.point(self._channel_table) if self._channel_table else frame
-        buffer = io.BytesIO()
-        image.save(buffer, 'JPEG', quality=quality, subsampling=0)
-        data = buffer.getvalue()
-        self._connection.send_frame(data)
+    def _adjust_colors(self, frame):
+        return frame.point(self._channel_table) if self._channel_table else frame
+
+    def _send_image(self, frame, quality, started, encoder=None):
+        image = self._adjust_colors(frame)
+        if encoder:
+            data = encoder.encode(image)
+        else:
+            buffer = io.BytesIO()
+            image.save(buffer, 'JPEG', quality=quality, subsampling=0)
+            data = buffer.getvalue()
+        self._connection.send_frame(data, video=encoder is not None)
         self._last_sent_image = frame
         finished = time.perf_counter()
         self._sent_frames.append((finished, len(data)))

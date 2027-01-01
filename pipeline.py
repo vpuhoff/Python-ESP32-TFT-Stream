@@ -305,9 +305,9 @@ class StreamPipeline:
 
         target_interval = self.config.get('generator_target_interval_sec', 0.05)
         low_water_mark = self.config.get('generator_low_water_mark', 2)
+        next_frame_time = time.perf_counter()
 
         while not self.pipeline_internal_stop_event.is_set() and not self.global_server_stop_event.is_set():
-            loop_start_time = time.monotonic()
             q_size = self.frames_queue.qsize()
             self.metrics['frames_queue_size'].labels(pipeline_name=self.name).observe(q_size)
 
@@ -384,8 +384,11 @@ class StreamPipeline:
                     traceback.print_exc()
                     time.sleep(0.1)
 
-                elapsed_this_loop = time.monotonic() - loop_start_time
-                sleep_duration = target_interval - elapsed_this_loop
+                # Ждём до отметки на общей шкале: таймер Windows просыпается с опозданием до 16 мс,
+                # и при отсчёте от начала кадра эти опоздания складывались бы в потерю частоты
+                now = time.perf_counter()
+                next_frame_time = max(next_frame_time + target_interval, now - target_interval)
+                sleep_duration = next_frame_time - now
                 if sleep_duration > 0:
                     self.pipeline_internal_stop_event.wait(sleep_duration)
             else: 

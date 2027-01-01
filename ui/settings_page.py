@@ -28,7 +28,7 @@ class SettingsPage(ft.Column):
         self._max_side = ft.Dropdown(
             label='Чёткость картинки', border=input_border(), expand=True,
             options=[ft.DropdownOption(key=str(side), text=text) for side, text in MAX_SIDES.items()])
-        self._quality = number_field('Качество сжатия JPEG', DEFAULT_QUALITY, 30, 95, '%')
+        self._quality = number_field('Качество картинки', DEFAULT_QUALITY, 30, 95, '%')
 
         self._gamma = ft.Slider(min=0.5, max=2.5, divisions=20, on_change=self._gamma_changed, expand=True)
         self._gamma_label = ft.Text(width=40, weight=ft.FontWeight.W_600, text_align=ft.TextAlign.RIGHT)

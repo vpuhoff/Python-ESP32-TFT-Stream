@@ -6,12 +6,16 @@
 компьютер отвечает JSON {"app": "displayhub", "name": имя ПК, "port": порт TCP}.
 
 Дальше связь по TCP. Каждое сообщение: тип (1 байт), длина (u32, big-endian), данные.
-  телефон -> ПК:  H  JSON {"version", "key", "name", "width", "height"}, первое сообщение
+  телефон -> ПК:  H  JSON {"version", "key", "name", "width", "height", "codecs"}, первое сообщение;
+                     codecs: ["h264"], если телефон умеет показывать видео
                   R  JSON {"width", "height"}, экран повернули
-                  A  кадр показан
+                  A  кадр показан (F или V)
+                  E  видео показать не удалось, нужен JPEG; в данных причина
                   P  раз в секунду, ПК отвечает таким же
   ПК -> телефон:  S  JSON {"status": ...}, одно из состояний STATUS_*
                   F  кадр JPEG
+                  C  JSON {"width", "height"}, начинается новый поток H.264
+                  V  кадр H.264 (Annex B), первый в потоке опорный
 
 key телефон придумывает при первом запуске, это его пропуск. В config.yaml хранится только
 хеш (phone_id). Незнакомый телефон ничего не видит, пока его не разрешат на ПК.
@@ -74,6 +78,8 @@ class PhoneConnection:
         self._send_lock = threading.Lock()
         self._shown = threading.Condition()
         self._in_flight = 0
+        self._last_shown = 0.0
+        self.video = False       # телефон умеет показывать H.264
 
     def handshake(self):
         kind, body = self._receive()
@@ -86,6 +92,8 @@ class PhoneConnection:
         self.id, self.code = phone_id(key), pairing_code(key)
         self.name = ''.join(c for c in str(hello.get('name', '')) if c.isprintable()).strip()[:40] or 'Телефон'
         self.screen_size = _read_size(hello)
+        codecs = hello.get('codecs')
+        self.video = isinstance(codecs, list) and 'h264' in codecs
         return hello.get('version') == PROTOCOL_VERSION
 
     def _receive_exactly(self, size):
@@ -112,7 +120,11 @@ class PhoneConnection:
             elif kind == b'A':
                 with self._shown:
                     self._in_flight = max(0, self._in_flight - 1)
+                    self._last_shown = time.monotonic()
                     self._shown.notify_all()
+            elif kind == b'E':
+                reason = ''.join(c for c in body.decode('utf-8', 'replace') if c.isprintable())
+                self.drop_video(f'телефон не смог показать видео ({reason})')
             elif kind == b'R':
                 self.screen_size = _read_size(json.loads(body))
 
@@ -143,11 +155,28 @@ class PhoneConnection:
         with self._shown:
             return self._shown.wait_for(lambda: self._in_flight < limit or self.closed, timeout)
 
-    def send_frame(self, jpeg):
+    def settled(self, allowed, quiet):
+        """Непоказанных кадров не больше allowed, и новых ответов нет уже quiet секунд."""
+        with self._shown:
+            return self._in_flight <= allowed and time.monotonic() - self._last_shown >= quiet
+
+    def drop_video(self, reason):
+        """До переподключения телефон получает только JPEG."""
+        if self.video:
+            self.video = False
+            EVENT_LOG.add('WARN', SOURCE_NAME, f'{self.name}: {reason}, передаём JPEG')
+        with self._shown:
+            self._in_flight = 0
+            self._shown.notify_all()
+
+    def start_video(self, size):
+        self._send(b'C', json.dumps({'width': size[0], 'height': size[1]}).encode())
+
+    def send_frame(self, data, video=False):
         with self._shown:
             self._in_flight += 1
         try:
-            self._send(b'F', jpeg)
+            self._send(b'V' if video else b'F', data)
         except OSError:
             self.close()
             raise

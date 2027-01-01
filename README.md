@@ -1,6 +1,6 @@
 # ESP32-C3 Real-time Screen/Data Streaming Client/Server
 
-Turns a small TFT display on an ESP32-C3 or an old Android phone into a wireless second screen for a PC. The Python server captures a program window or a screen region, or draws a dashboard (Prometheus metrics, CPU load), and streams it over Wi-Fi. The board gets only the changed parts of the picture, phones get compressed frames.
+Turns a small TFT display on an ESP32-C3 or an old Android phone into a wireless second screen for a PC. The Python server captures a program window or a screen region, or draws a dashboard (Prometheus metrics, CPU load), and streams it over Wi-Fi. The board gets only the changed parts of the picture, phones get H.264 video or JPEG.
 
 ![Display Hub: live preview, connection status and image source](docs/images/app-display.png)
 
@@ -120,7 +120,8 @@ To use an Android phone as a display:
 3.  Choose the image source for the phone. The picture follows the phone's rotation, even if auto-rotate is off in Android.
 
 * Tap the picture on the phone to connect to another computer. If the PC is not found, enter its address there.
-* Sharpness, JPEG quality and frame rate are in the settings. Lower them if the phone is old or Wi-Fi is weak.
+* Windows, the screen and Chrome tabs are sent as H.264 video, up to 60 frames per second if the frame rate in the settings allows it. Dashboards are sent as JPEG, which keeps small coloured text sharper.
+* Sharpness, picture quality and frame rate are in the settings. Lower them if the phone is old or Wi-Fi is weak.
 * **Забыть телефон** (forget the phone) in the settings takes the permission back.
 * The connection is not encrypted, so use it only in a network you trust.
 * The screen stays on while there is a picture and for 10 minutes after it is gone.
@@ -188,7 +189,8 @@ Everything is stored in `config.yaml`. Another file can be given in the `APP_CON
 | `min_dirty_rect_threshold`, `max_dirty_rect_threshold` | Limits of the threshold: higher is smoother, lower is more accurate |
 | `udp_enabled`, `udp_max_rate_kbps` | UDP transfer and its speed limit, KB/s |
 | `type`, `phone_id` | `ANDROID` and the phone's identifier; the app adds them when a phone is allowed |
-| `phone_max_side`, `jpeg_quality` | Phones: longest side of the picture (1280 by default) and JPEG quality (85) |
+| `phone_max_side`, `jpeg_quality` | Phones: longest side of the picture (1280 by default) and picture quality (85), for both JPEG and H.264 |
+| `phone_codec` | Phones: `jpeg` turns H.264 off; `auto` by default |
 | `phone_port` | TCP port for phones, in `global_settings`; 8887 by default, 0 turns phones off |
 | `prometheus_exporter_port` | Port of the server's own metrics, in `global_settings`; 0 turns them off |
 
@@ -217,7 +219,7 @@ prometheus_grid_layout:
 4.  Frames go to UDP port 8889 on the board. After each frame the board reports missing packets over TCP, and the server resends those areas with the next frame. The protocol is described in `udp_transport.py`.
 5.  The board draws every packet at once with `TFT_eSPI.pushImage()` and reconnects if the connection is lost.
 
-Phones find the PC with a broadcast to UDP port 8886 and connect to TCP port 8887. The phone reports its screen size, and the server sends JPEG frames of matching proportions, never more than two ahead of what the phone has shown. When the picture stops changing, it is sent once more in higher quality. The protocol is described in `phone_server.py`.
+Phones find the PC with a broadcast to UDP port 8886 and connect to TCP port 8887. The phone reports its screen size, and the server sends frames of matching proportions, never more than a few ahead of what the phone has shown. Moving pictures go as H.264, which carries only the changes and needs about a tenth of the JPEG traffic; the phone decodes it with its video decoder. If the decoder fails or hangs, the server switches to JPEG. When the picture stops changing, it is sent once more as a high-quality JPEG. The protocol is described in `phone_server.py`.
 
 | File | Purpose |
 |---|---|
@@ -232,6 +234,7 @@ Phones find the PC with a broadcast to UDP port 8886 and connect to TCP port 888
 | `prometheus_monitor_generator.py`, `graphics_engine.py` | Metrics dashboard: data and drawing |
 | `cpu_monitor_generator.py`, `bios_drawer.py` | CPU monitor and BIOS screen |
 | `phone_server.py`, `phone_pipeline.py` | Phones: discovery, permission and sending frames |
+| `video_encoder.py` | H.264 compression for phones |
 | `android/` | Android app and its build script |
 | `udp_transport.py` | UDP transfer with recovery of lost packets |
 | `metrics.py` | The server's own Prometheus metrics |
@@ -257,13 +260,14 @@ Phones find the PC with a broadcast to UDP port 8886 and connect to TCP port 888
 ## Ideas for Improvement
 
 * Touch control from the phone.
-* Video compression (H.264) for phones.
 * Capture of program windows covered by other windows; Chrome tabs already work this way.
 * Simple lossless compression, such as run-length encoding.
 
 ## License
 
-This project is released under the MIT License.
+The source code and the Android app are released under the [MIT License](LICENSE).
+
+The Windows build made by `build.py` also contains the x264 encoder (GPL-2.0-or-later), which comes with PyAV. If you distribute that build, it is covered by the GPL as a whole: include the licence texts and provide the source code, including that of x264 and FFmpeg.
 
 ## Acknowledgements
 
@@ -276,5 +280,6 @@ This project is released under the MIT License.
 * [py-cpuinfo](https://github.com/workhorsy/py-cpuinfo)
 * [Prometheus Python Client](https://github.com/prometheus/client_python)
 * [Prometheus API Client Python](https://github.com/4n4nd/prometheus-api-client-python)
+* [PyAV](https://github.com/PyAV-Org/PyAV), [FFmpeg](https://ffmpeg.org/) and [x264](https://www.videolan.org/developers/x264.html)
 * [TFT_eSPI](https://github.com/Bodmer/TFT_eSPI) by Bodmer
 * [Arduino Core for ESP32](https://github.com/espressif/arduino-esp32)

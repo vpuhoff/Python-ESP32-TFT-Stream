@@ -1,5 +1,6 @@
 package io.github.vpuhoff.displayhub;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -37,6 +38,12 @@ final class HubConnection {
 
         /** Показывает кадр; после показа нужно вызвать frameShown(). */
         void onFrame(byte[] jpeg, int length);
+
+        /** Дальше пойдёт новый поток H.264 с таким размером кадра. */
+        void onVideoStart(int width, int height);
+
+        /** Очередной кадр H.264; после показа тоже нужно вызвать frameShown(). */
+        void onVideoFrame(byte[] data, int length);
     }
 
     static final int DEFAULT_PORT = 8887;
@@ -112,6 +119,12 @@ final class HubConnection {
         send('A', new byte[0]);
     }
 
+    /** Видео показать не получается, пусть компьютер шлёт JPEG. */
+    void videoFailed(String reason) {
+        String text = reason.substring(0, Math.min(reason.length(), 1000));  // ПК принимает до 4 КБ
+        send('E', text.getBytes(StandardCharsets.UTF_8));
+    }
+
     synchronized void resize(int newWidth, int newHeight) {
         if (newWidth == width && newHeight == height) {
             return;
@@ -154,7 +167,8 @@ final class HubConnection {
         try {
             JSONObject json = new JSONObject().put("width", width).put("height", height);
             if (hello) {
-                json.put("version", PROTOCOL_VERSION).put("key", key).put("name", deviceName);
+                json.put("version", PROTOCOL_VERSION).put("key", key).put("name", deviceName)
+                        .put("codecs", new JSONArray().put("h264"));
             }
             return json.toString().getBytes(StandardCharsets.UTF_8);
         } catch (JSONException e) {
@@ -270,6 +284,11 @@ final class HubConnection {
                 input.readFully(buffer, 0, length);
                 if (type == 'F') {
                     listener.onFrame(buffer, length);
+                } else if (type == 'V') {
+                    listener.onVideoFrame(buffer, length);
+                } else if (type == 'C') {
+                    JSONObject video = new JSONObject(new String(buffer, 0, length, StandardCharsets.UTF_8));
+                    listener.onVideoStart(video.getInt("width"), video.getInt("height"));
                 } else if (type == 'S') {
                     status = new JSONObject(new String(buffer, 0, length, StandardCharsets.UTF_8)).getString("status");
                     listener.onStatus(status, host.name);

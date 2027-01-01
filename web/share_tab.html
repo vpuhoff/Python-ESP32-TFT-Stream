@@ -86,7 +86,7 @@ async function choose() {
   let stream;
   try {
     stream = await navigator.mediaDevices.getDisplayMedia({
-      video: { displaySurface: 'browser', frameRate: { max: 30 } },
+      video: { displaySurface: 'browser', frameRate: { max: 60 } },
       audio: false,
       selfBrowserSurface: 'exclude',
       surfaceSwitching: 'include',

@@ -46,6 +46,7 @@ class TabReceiver:
         self._session = None
         self._image = None
         self._frame_id = 0
+        self._sequence = -1  # номер последнего кадра у страницы
         self._last_contact = 0.0
         self._readers = {}  # дисплей -> (когда забирал кадр, размер, интервал)
         self._server = QuickHTTPServer(('127.0.0.1', port), _Handler)
@@ -86,20 +87,22 @@ class TabReceiver:
     def begin(self, session):
         """Новая передача заменяет прежнюю, даже если та идёт с другой страницы."""
         with self._lock:
-            self._session, self._image = session, None
+            self._session, self._image, self._sequence = session, None, -1
             self._last_contact = time.monotonic()
         EVENT_LOG.add('INFO', SOURCE_NAME, 'Передача вкладки началась')
         return self._state()
 
-    def accept(self, session, image=None):
+    def accept(self, session, image=None, sequence=None):
         """Принимает кадр или сигнал «я на связи». None, если передачу ведёт другая страница."""
         with self._lock:
             if self._session is None:
-                self._session = session  # приложение перезапустили, а страница осталась открытой
+                self._session, self._sequence = session, -1  # приложение перезапустили, а страница осталась открытой
             elif session != self._session:
                 return None
             self._last_contact = time.monotonic()
-            if image is not None:
+            # Страница шлёт несколько кадров сразу, и старый может прийти после нового
+            if image is not None and (sequence is None or sequence > self._sequence):
+                self._sequence = self._sequence if sequence is None else sequence
                 self._image = image
                 self._frame_id += 1
         return self._state()
@@ -174,6 +177,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get('Content-Length', 0))
             width, height = int(self.headers.get('X-Width', 0)), int(self.headers.get('X-Height', 0))
+            sequence = int(self.headers['X-Sequence']) if 'X-Sequence' in self.headers else None
         except ValueError:
             return self._reply(400)
         is_frame = self.path == '/frame'
@@ -191,7 +195,7 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == '/start':
             state = receiver.begin(session)
         elif is_frame:
-            state = receiver.accept(session, Image.frombytes('RGB', (width, height), body, 'raw', 'RGBX'))
+            state = receiver.accept(session, Image.frombytes('RGB', (width, height), body, 'raw', 'RGBX'), sequence)
         elif self.path == '/ping':
             state = receiver.accept(session)
         elif self.path == '/stop':

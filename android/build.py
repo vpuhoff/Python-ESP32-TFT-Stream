@@ -23,8 +23,8 @@ KEYSTORE = os.path.join(HERE, 'signing.p12')
 KEY_PASSWORD = os.environ.get('DISPLAYHUB_KEY_PASSWORD', 'displayhub')
 MIN_SDK = 24
 TARGET_SDK = 35
-VERSION_CODE = 2
-VERSION_NAME = '1.1'
+VERSION_CODE = 4
+VERSION_NAME = '1.2.1'
 
 
 def run(*command):
