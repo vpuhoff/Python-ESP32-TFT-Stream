@@ -44,6 +44,8 @@ class UdpFrameSender:
         self._last_ack_time = 0.0    # последний ответ платы или отправка после простоя
         self._last_poll_time = 0.0
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        # Если у ПК несколько адаптеров в одной сети, кадры должны идти через тот же, что и TCP
+        self._socket.bind((connection.getsockname()[0], 0))
 
     @classmethod
     def handshake(cls, connection, max_rate, timeout=0.5):
